@@ -49,7 +49,10 @@ fn run_tui() -> std::io::Result<()> {
     ratatui::run(|terminal| {
         loop {
             if dirty {
-                terminal.draw(|frame| ui::draw(frame, &app))?;
+                terminal.draw(|frame| {
+                    app.strip_mode = frame.area().height <= ui::STRIP_MAX_HEIGHT;
+                    ui::draw(frame, &app);
+                })?;
                 dirty = false;
             }
 

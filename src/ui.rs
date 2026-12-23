@@ -92,6 +92,9 @@ impl Theme {
     }
 }
 
+/// Height threshold at or below which `clearhead` switches to compact Strip mode.
+pub const STRIP_MAX_HEIGHT: u16 = 8;
+
 /// Top-level draw entry point (uses `NO_COLOR` env automatically).
 pub fn draw(frame: &mut Frame, app: &App) {
     draw_with_theme(frame, app, Theme::from_env());
@@ -114,8 +117,8 @@ pub fn draw_with_theme(frame: &mut Frame, app: &App, theme: Theme) {
         return;
     }
 
-    // Height <= 8: ultra-compact multi-session Strip above/below a 2x2 terminal grid.
-    if area.height <= 8 {
+    // Height <= STRIP_MAX_HEIGHT: ultra-compact multi-session Strip above/below a 2x2 grid.
+    if area.height <= STRIP_MAX_HEIGHT {
         draw_strip(frame, area, app, theme);
     } else {
         draw_full(frame, area, app, theme);
@@ -210,12 +213,13 @@ fn format_strip_row(
         "clean".to_string()
     };
 
-    let (seam_text, seam_style) = match c.seam_summary {
-        SeamSummary::Clean => ("seams ✓".to_string(), theme.ok()),
-        SeamSummary::Changed(n) => (format!("{n} gap !"), theme.warn()),
-        SeamSummary::SharedDir => ("shared ~".to_string(), theme.warn()),
-        SeamSummary::NotChecked => ("seams ?".to_string(), theme.muted()),
+    let seam_text = match c.seam_summary {
+        SeamSummary::Clean => "seams ✓".to_string(),
+        SeamSummary::Changed(n) => format!("{n} gap !"),
+        SeamSummary::SharedDir => "shared ~".to_string(),
+        SeamSummary::NotChecked => "seams ?".to_string(),
     };
+    let seam_style = theme.seam_style(c.seam_summary);
 
     let check_text = format!("checks {}", c.active.check_summary.symbol());
     let check_style = theme.check_style(&c.active.check_summary);
@@ -248,9 +252,12 @@ fn format_strip_row(
     ];
 
     if is_selected {
-        // Keep selected row unmistakably highlighted across the line.
+        // Strip DIM so inverted selection stays crisp and high-contrast across terminal themes.
         for sp in &mut spans {
-            sp.style = sp.style.add_modifier(Modifier::REVERSED);
+            sp.style = sp
+                .style
+                .remove_modifier(Modifier::DIM)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD);
         }
     }
     Line::from(spans)
@@ -287,12 +294,16 @@ fn draw_full(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
         draw_needs_panel(frame, needs_area, session, theme);
         draw_trust_panel(frame, trust_area, session, selected_row, theme);
     } else {
-        // Narrow side-by-side split pane: Chain above, compact Needs/Trust below.
+        // Narrow side-by-side split pane: 1-line Needs banner + Chain + compact Trust below.
         let detail_height = (body_area.height / 3).clamp(5, 10);
-        let [chain_area, detail_area] =
-            Layout::vertical([Constraint::Min(0), Constraint::Length(detail_height)])
-                .areas(body_area);
+        let [needs_line, chain_area, detail_area] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(detail_height),
+        ])
+        .areas(body_area);
 
+        frame.render_widget(narrow_needs_line(session, theme), needs_line);
         draw_chain_panel(
             frame,
             chain_area,
@@ -512,11 +523,13 @@ fn render_tree_row(
             };
             spans.push(Span::styled(msg, style));
         }
-        RowKind::File { stat, .. } => {
+        RowKind::File {
+            stat, has_counts, ..
+        } => {
             spans.push(Span::raw(stat.path.clone()));
             if stat.binary {
                 spans.push(Span::styled(" (binary)", theme.muted()));
-            } else if stat.added > 0 || stat.removed > 0 {
+            } else if *has_counts && (stat.added > 0 || stat.removed > 0) {
                 spans.push(Span::styled(format!(" +{}", stat.added), theme.ok()));
                 spans.push(Span::styled(format!(" -{}", stat.removed), theme.err()));
             }
@@ -525,10 +538,49 @@ fn render_tree_row(
 
     if is_selected {
         for sp in &mut spans {
-            sp.style = sp.style.add_modifier(Modifier::REVERSED | Modifier::BOLD);
+            sp.style = sp
+                .style
+                .remove_modifier(Modifier::DIM)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD);
         }
     }
     Line::from(spans)
+}
+
+/// Single-line Needs You banner for narrow split panes so urgent states are never hidden.
+fn narrow_needs_line(session: &SessionView, theme: Theme) -> Line<'static> {
+    let c = &session.chain;
+    if !c.connected {
+        return Line::from(Span::styled(
+            " ? Hooks off — prompts & gaps not checked",
+            theme.muted(),
+        ));
+    }
+    if c.attention == AttentionState::Waiting {
+        let (msg, style) =
+            format_attention(c.attention, c.attention_reason.as_deref(), true, theme);
+        return Line::from(Span::styled(format!(" {msg}"), style));
+    }
+    if let SeamSummary::Changed(n) = c.seam_summary {
+        return Line::from(Span::styled(
+            format!(" ! {n} between-prompt gap(s) changed (press d for diff)"),
+            theme.warn(),
+        ));
+    }
+    if !c.active.overlaps.is_empty() {
+        return Line::from(Span::styled(
+            format!(
+                " ~ {} file(s) re-touched after earlier commit",
+                c.active.overlaps.len()
+            ),
+            theme.warn(),
+        ));
+    }
+    let (msg, style) = format_attention(c.attention, c.attention_reason.as_deref(), true, theme);
+    Line::from(vec![
+        Span::styled(" Needs you: ", theme.muted()),
+        Span::styled(msg, style),
+    ])
 }
 
 fn draw_needs_panel(frame: &mut Frame, area: Rect, session: &SessionView, theme: Theme) {
@@ -681,9 +733,20 @@ fn draw_trust_panel(
                 )));
             }
         }
-        Some(RowKind::File { stat, .. }) => {
+        Some(RowKind::File {
+            stat, has_counts, ..
+        }) => {
             lines.push(Line::from(Span::styled(stat.path.clone(), theme.accent())));
-            lines.push(Line::from(format!("+{} -{}", stat.added, stat.removed)));
+            if stat.binary {
+                lines.push(Line::from(Span::styled("Binary file", theme.muted())));
+            } else if *has_counts {
+                lines.push(Line::from(format!("+{} -{}", stat.added, stat.removed)));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "File touched in commit",
+                    theme.muted(),
+                )));
+            }
             lines.push(Line::from(Span::styled(
                 "Press Enter or d to view inline diff.",
                 theme.muted(),
@@ -1057,5 +1120,14 @@ mod tests {
             render(&app, w, h, Theme { color: true });
             render(&app, w, h, Theme::mono());
         }
+    }
+
+    #[test]
+    fn narrow_pane_surfaces_waiting_attention_banner() {
+        let mut app = rich_app();
+        app.sessions[0].chain.attention = AttentionState::Waiting;
+        app.sessions[0].chain.attention_reason = Some("Approve bash".to_string());
+        let screen = render(&app, 64, 16, Theme::mono());
+        assert!(screen.contains("! WAIT: Approve bash"));
     }
 }

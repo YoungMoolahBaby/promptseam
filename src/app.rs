@@ -52,6 +52,7 @@ pub enum RowKind {
     ActiveHeader,
     File {
         stat: FileStat,
+        has_counts: bool,
         from_tree: Option<String>,
         to_tree: Option<String>,
     },
@@ -97,6 +98,7 @@ pub struct App {
     pub expanded: HashSet<NodeId>,
     pub diff: Option<DiffView>,
     pub status_note: Option<String>,
+    pub strip_mode: bool,
     watched_mtimes: HashMap<PathBuf, Option<SystemTime>>,
 }
 
@@ -114,6 +116,7 @@ impl App {
             expanded,
             diff: None,
             status_note: None,
+            strip_mode: false,
             watched_mtimes: HashMap::new(),
         };
         app.refresh();
@@ -133,6 +136,7 @@ impl App {
             expanded,
             diff: None,
             status_note: None,
+            strip_mode: false,
             watched_mtimes: HashMap::new(),
         };
         app.ensure_valid_selection();
@@ -151,7 +155,10 @@ impl App {
             .and_then(|p| store::load_registry(p).ok())
             .unwrap_or_default();
 
-        let ordered = order_registry_entries(&reg.sessions);
+        let ordered: Vec<SessionEntry> = order_registry_entries(&reg.sessions)
+            .into_iter()
+            .filter(|e| Path::new(&e.git_dir).exists())
+            .collect();
         let mut repo_counts: HashMap<String, usize> = HashMap::new();
         for entry in &ordered {
             *repo_counts.entry(entry.repo.clone()).or_insert(0) += 1;
@@ -166,9 +173,6 @@ impl App {
         for entry in ordered.into_iter().take(MAX_SESSIONS) {
             let repo_path = PathBuf::from(&entry.repo);
             let git_dir = PathBuf::from(&entry.git_dir);
-            if !git_dir.exists() {
-                continue;
-            }
             let shared_dir = repo_counts.get(&entry.repo).copied().unwrap_or(0) > 1;
             let view =
                 load_session_view(&repo_path, &git_dir, Some(&entry), shared_dir, &mut watched);
@@ -278,6 +282,15 @@ impl App {
             let max_scroll = diff.lines.len().saturating_sub(1);
             let next = (diff.scroll as isize + delta).clamp(0, max_scroll as isize) as usize;
             diff.scroll = next;
+            return;
+        }
+        if self.strip_mode {
+            if !self.sessions.is_empty() {
+                let next = (self.active_session as isize + delta)
+                    .clamp(0, self.sessions.len().saturating_sub(1) as isize)
+                    as usize;
+                self.select_session(next);
+            }
             return;
         }
         let rows = self.visible_rows();
@@ -504,6 +517,7 @@ pub fn build_tree_rows(chain: &SessionChain, expanded: &HashSet<NodeId>) -> Vec<
                                 removed: 0,
                                 binary: false,
                             },
+                            has_counts: false,
                             from_tree: Some(parent_ref.clone()),
                             to_tree: Some(commit.sha.clone()),
                         },
@@ -581,6 +595,7 @@ pub fn build_tree_rows(chain: &SessionChain, expanded: &HashSet<NodeId>) -> Vec<
                         expanded: false,
                         kind: RowKind::File {
                             stat: stat.clone(),
+                            has_counts: true,
                             from_tree: Some(base_tree.clone()),
                             to_tree: chain.live_tree.clone(),
                         },
@@ -678,6 +693,7 @@ fn push_prompt_rows(
                 expanded: false,
                 kind: RowKind::File {
                     stat: stat.clone(),
+                    has_counts: true,
                     from_tree: from_tree.clone(),
                     to_tree: to_tree.clone(),
                 },
@@ -724,7 +740,11 @@ fn diff_spec_for_row(
                 None => &chain.active.prompts[*prompt_idx],
             };
             let from = turn.git_before.as_ref().and_then(|g| g.tree.clone());
-            let to = turn.git_after.as_ref().and_then(|g| g.tree.clone());
+            let to = turn
+                .git_after
+                .as_ref()
+                .and_then(|g| g.tree.clone())
+                .or_else(|| turn.in_progress.then(|| chain.live_tree.clone()).flatten());
             (format!("Prompt diff — {}", turn.prompt), from, to, None)
         }
         RowKind::ActiveHeader => {
@@ -744,6 +764,7 @@ fn diff_spec_for_row(
             stat,
             from_tree,
             to_tree,
+            ..
         } => (
             format!("File diff — {}", stat.path),
             from_tree.clone(),
@@ -764,6 +785,11 @@ fn load_session_view(
     let head_file = git_dir.join("HEAD");
     watched.insert(events_file.clone(), file_mtime(&events_file));
     watched.insert(head_file.clone(), file_mtime(&head_file));
+    if let Some(ref_file) = resolve_head_ref_file(git_dir) {
+        watched.insert(ref_file.clone(), file_mtime(&ref_file));
+    }
+    let packed_refs = git_common_dir(git_dir).join("packed-refs");
+    watched.insert(packed_refs.clone(), file_mtime(&packed_refs));
 
     let loaded = store::load_events(&events_file).unwrap_or_default();
     let commits = git::recent_commits(repo_path, COMMIT_LIMIT);
@@ -798,6 +824,29 @@ fn load_session_view(
 
 fn file_mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok()?.modified().ok()
+}
+
+/// Resolves the common `.git` directory for worktrees (which contain a `commondir` file).
+fn git_common_dir(git_dir: &Path) -> PathBuf {
+    if let Ok(rel) = fs::read_to_string(git_dir.join("commondir")) {
+        let trimmed = rel.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return if p.is_absolute() { p } else { git_dir.join(p) };
+        }
+    }
+    git_dir.to_path_buf()
+}
+
+/// Resolves the branch ref file referenced by `HEAD` (e.g. `.git/refs/heads/main`) so
+/// `git commit` triggers a quiet UI refresh without polling Git subprocesses.
+fn resolve_head_ref_file(git_dir: &Path) -> Option<PathBuf> {
+    let head_text = fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let target = head_text.trim().strip_prefix("ref:")?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    Some(git_common_dir(git_dir).join(target))
 }
 
 /// Concise human check label paired with its calm symbol.
@@ -938,5 +987,44 @@ mod tests {
         assert_eq!(app.sessions[0].label, "api");
         assert_eq!(app.sessions[1].label, "clearhead");
         assert_eq!(app.sessions[1].slot, Some(2));
+    }
+
+    #[test]
+    fn strip_mode_up_down_switches_between_sessions() {
+        let s1 = sample_session();
+        let mut s2 = sample_session();
+        s2.label = "api".to_string();
+        s2.repo = "C:/dev/api".to_string();
+
+        let mut app = App::from_sessions(vec![s1, s2]);
+        app.strip_mode = true;
+        assert_eq!(app.active_session, 0);
+        app.move_selection(1);
+        assert_eq!(app.active_session, 1);
+        app.move_selection(-1);
+        assert_eq!(app.active_session, 0);
+    }
+
+    #[test]
+    fn resolves_head_ref_file_for_normal_repo_and_worktree() {
+        let id = std::process::id();
+        let root = std::env::temp_dir().join(format!("clearhead-refwatch-{id}"));
+        let _ = fs::remove_dir_all(&root);
+        let common = root.join("main.git");
+        let wt = common.join("worktrees").join("feat");
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(common.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(wt.join("HEAD"), "ref: refs/heads/feat\n").unwrap();
+        fs::write(wt.join("commondir"), "../..\n").unwrap();
+
+        assert_eq!(
+            resolve_head_ref_file(&common),
+            Some(common.join("refs/heads/main"))
+        );
+        assert_eq!(
+            resolve_head_ref_file(&wt),
+            Some(wt.join("../..").join("refs/heads/feat"))
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
