@@ -88,6 +88,7 @@ pub enum ParseError {
     InvalidJson(String),
     UnsupportedVersion(u32),
     MissingField(&'static str),
+    InvalidTime(String),
     InvalidSlot(u8),
 }
 
@@ -97,6 +98,7 @@ impl std::fmt::Display for ParseError {
             Self::InvalidJson(msg) => write!(f, "invalid json: {msg}"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported protocol version: {v}"),
             Self::MissingField(field) => write!(f, "missing required field: {field}"),
+            Self::InvalidTime(raw) => write!(f, "invalid RFC 3339 time: '{raw}'"),
             Self::InvalidSlot(slot) => write!(f, "invalid slot {slot} (expected 1..=4)"),
         }
     }
@@ -122,27 +124,37 @@ pub fn parse_event_line(line: &str) -> Result<Event, ParseError> {
     Ok(event)
 }
 
-/// Validates envelope invariants on an `Event`.
+/// Validates envelope and payload invariants on an `Event`.
 pub fn validate_event(event: &Event) -> Result<(), ParseError> {
     if event.v != PROTOCOL_VERSION {
         return Err(ParseError::UnsupportedVersion(event.v));
     }
-    if event.time.trim().is_empty() {
-        return Err(ParseError::MissingField("time"));
+    require_non_empty("time", &event.time)?;
+    if OffsetDateTime::parse(&event.time, &Rfc3339).is_err() {
+        return Err(ParseError::InvalidTime(event.time.clone()));
     }
-    if event.harness.trim().is_empty() {
-        return Err(ParseError::MissingField("harness"));
-    }
-    if event.session_id.trim().is_empty() {
-        return Err(ParseError::MissingField("session_id"));
-    }
-    if event.repo.trim().is_empty() {
-        return Err(ParseError::MissingField("repo"));
-    }
+    require_non_empty("harness", &event.harness)?;
+    require_non_empty("session_id", &event.session_id)?;
+    require_non_empty("repo", &event.repo)?;
     if let Some(slot) = event.slot {
         validate_slot(slot)?;
     }
+    match &event.payload {
+        EventPayload::PromptStart { prompt, .. } => require_non_empty("prompt", prompt)?,
+        EventPayload::Check { cmd, .. } => require_non_empty("cmd", cmd)?,
+        EventPayload::SessionStart
+        | EventPayload::PromptEnd { .. }
+        | EventPayload::Attention { .. } => {}
+    }
     Ok(())
+}
+
+fn require_non_empty(field: &'static str, value: &str) -> Result<(), ParseError> {
+    if value.trim().is_empty() {
+        Err(ParseError::MissingField(field))
+    } else {
+        Ok(())
+    }
 }
 
 /// Serializes an event to a single JSON line (no trailing newline).
@@ -234,20 +246,38 @@ mod tests {
     }
 
     #[test]
-    fn rejects_wrong_version_empty_fields_and_bad_slots() {
+    fn rejects_invalid_version_time_slot_and_blank_fields() {
         let bad_v = r#"{"v":2,"time":"2026-12-22T22:10:05-08:00","kind":"session_start","harness":"claude","session_id":"s1","repo":"C:/dev/app"}"#;
         assert_eq!(
             parse_event_line(bad_v),
             Err(ParseError::UnsupportedVersion(2))
         );
 
+        let bad_time = r#"{"v":1,"time":"yesterday","kind":"session_start","harness":"claude","session_id":"s1","repo":"C:/dev/app"}"#;
+        assert_eq!(
+            parse_event_line(bad_time),
+            Err(ParseError::InvalidTime("yesterday".to_string()))
+        );
+
         let bad_slot = r#"{"v":1,"time":"2026-12-22T22:10:05-08:00","kind":"session_start","harness":"claude","session_id":"s1","repo":"C:/dev/app","slot":5}"#;
         assert_eq!(parse_event_line(bad_slot), Err(ParseError::InvalidSlot(5)));
 
-        let missing_harness = r#"{"v":1,"time":"2026-12-22T22:10:05-08:00","kind":"session_start","harness":"  ","session_id":"s1","repo":"C:/dev/app"}"#;
+        let blank_harness = r#"{"v":1,"time":"2026-12-22T22:10:05-08:00","kind":"session_start","harness":"  ","session_id":"s1","repo":"C:/dev/app"}"#;
         assert_eq!(
-            parse_event_line(missing_harness),
+            parse_event_line(blank_harness),
             Err(ParseError::MissingField("harness"))
+        );
+
+        let blank_prompt = r#"{"v":1,"time":"2026-12-22T22:10:05-08:00","kind":"prompt_start","harness":"claude","session_id":"s1","repo":"C:/dev/app","prompt":"  "}"#;
+        assert_eq!(
+            parse_event_line(blank_prompt),
+            Err(ParseError::MissingField("prompt"))
+        );
+
+        let blank_cmd = r#"{"v":1,"time":"2026-12-22T22:10:05-08:00","kind":"check","harness":"claude","session_id":"s1","repo":"C:/dev/app","cmd":"","passed":true}"#;
+        assert_eq!(
+            parse_event_line(blank_cmd),
+            Err(ParseError::MissingField("cmd"))
         );
     }
 

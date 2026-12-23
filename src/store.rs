@@ -4,11 +4,32 @@ use std::{
     fs::{self, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{self, Event, PROTOCOL_VERSION};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Normalizes a filesystem path string for stable cross-platform session keys.
+/// Uses forward slashes and strips trailing slashes (preserving root like `/` or `C:/`).
+pub fn normalize_path_str(raw: &str) -> String {
+    let mut s = raw.replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    s
+}
+
+/// Normalizes a `Path` for stable cross-platform session keys.
+pub fn normalize_path(path: &Path) -> String {
+    normalize_path_str(&path.to_string_lossy())
+}
 
 /// Location of a worktree's event log inside its Git directory.
 pub fn events_path(git_dir: &Path) -> PathBuf {
@@ -102,23 +123,18 @@ impl SessionRegistry {
     /// - If `entry.slot` is `Some(s)`, moves pin `s` exclusively to this session.
     /// - If `entry.slot` is `None`, preserves any existing pin on this session.
     pub fn upsert(&mut self, mut entry: SessionEntry) {
+        entry.repo = normalize_path_str(&entry.repo);
+        entry.git_dir = normalize_path_str(&entry.git_dir);
+
         if let Some(slot) = entry.slot {
-            if protocol::validate_slot(slot).is_err() {
-                entry.slot = None;
+            if protocol::validate_slot(slot).is_ok() {
+                self.clear_slot(slot);
             } else {
-                for existing in &mut self.sessions {
-                    if existing.slot == Some(slot) {
-                        existing.slot = None;
-                    }
-                }
+                entry.slot = None;
             }
         }
 
-        if let Some(existing) = self
-            .sessions
-            .iter_mut()
-            .find(|s| s.repo == entry.repo && s.session_id == entry.session_id)
-        {
+        if let Some(existing) = self.find_mut(&entry.repo, &entry.session_id) {
             let keep_slot = entry.slot.or(existing.slot);
             *existing = entry;
             existing.slot = keep_slot;
@@ -134,33 +150,36 @@ impl SessionRegistry {
         {
             return false;
         }
-        if !self
-            .sessions
-            .iter()
-            .any(|e| e.repo == repo && e.session_id == session_id)
-        {
+        let repo = normalize_path_str(repo);
+        if self.find_mut(&repo, session_id).is_none() {
             return false;
         }
         if let Some(s) = slot {
-            for e in &mut self.sessions {
-                if e.slot == Some(s) {
-                    e.slot = None;
-                }
-            }
+            self.clear_slot(s);
         }
-        if let Some(target) = self
-            .sessions
-            .iter_mut()
-            .find(|e| e.repo == repo && e.session_id == session_id)
-        {
+        if let Some(target) = self.find_mut(&repo, session_id) {
             target.slot = slot;
             return true;
         }
         false
     }
+
+    fn clear_slot(&mut self, slot: u8) {
+        for entry in &mut self.sessions {
+            if entry.slot == Some(slot) {
+                entry.slot = None;
+            }
+        }
+    }
+
+    fn find_mut(&mut self, repo: &str, session_id: &str) -> Option<&mut SessionEntry> {
+        self.sessions
+            .iter_mut()
+            .find(|s| s.repo == repo && s.session_id == session_id)
+    }
 }
 
-/// Loads the global registry. Missing or corrupt files yield an empty registry.
+/// Loads the global registry. Missing file yields an empty registry; corrupt JSON returns `InvalidData`.
 pub fn load_registry(path: &Path) -> io::Result<SessionRegistry> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
@@ -172,30 +191,56 @@ pub fn load_registry(path: &Path) -> io::Result<SessionRegistry> {
     Ok(parsed)
 }
 
-/// Atomically writes the global registry to disk.
+/// Atomically writes the global registry to disk using a unique sibling temp file.
 pub fn save_registry(path: &Path, registry: &SessionRegistry) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string_pretty(registry)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     fs::write(&tmp, json)?;
-    fs::rename(&tmp, path)
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
-/// Convenience: loads registry (falling back to empty if corrupted), upserts entry, and saves.
+/// Loads registry (resetting only if missing or corrupt JSON), upserts `entry`, and saves.
 pub fn record_session(path: &Path, entry: SessionEntry) -> io::Result<()> {
-    let mut reg = load_registry(path).unwrap_or_default();
+    let mut reg = match load_registry(path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => SessionRegistry::default(),
+        Err(e) => return Err(e),
+    };
     reg.upsert(entry);
     save_registry(path, &reg)
+}
+
+/// Persists an event to the worktree's event log and updates the global registry if available.
+/// Shared by `clearhead emit` and all built-in harness ingest adapters.
+pub fn persist_event(git_dir: &Path, event: &Event) -> io::Result<()> {
+    append_event(&events_path(git_dir), event)?;
+    if let Some(reg_path) = registry_path() {
+        let entry = SessionEntry {
+            session_id: event.session_id.clone(),
+            harness: event.harness.clone(),
+            repo: event.repo.clone(),
+            git_dir: normalize_path(git_dir),
+            last_seen: event.time.clone(),
+            slot: event.slot,
+        };
+        record_session(&reg_path, entry)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::protocol::{EventPayload, GitSnapshot};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -210,6 +255,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn normalizes_paths_consistently() {
+        assert_eq!(normalize_path_str(r"C:\dev\app\"), "C:/dev/app");
+        assert_eq!(normalize_path_str("C:/dev/app///"), "C:/dev/app");
+        assert_eq!(normalize_path_str("C:\\"), "C:/");
+        assert_eq!(normalize_path_str("/"), "/");
     }
 
     #[test]
@@ -278,10 +331,10 @@ mod tests {
         // Session 1 pins slot 1.
         record_session(
             &reg_path,
-            make("s1", "C:/dev/a", Some(1), "2026-12-22T22:00:00-08:00"),
+            make("s1", r"C:\dev\a\", Some(1), "2026-12-22T22:00:00-08:00"),
         )
         .unwrap();
-        // Subsequent event for s1 without slot preserves pin 1.
+        // Subsequent event for s1 with forward slashes matches same session & preserves pin 1.
         record_session(
             &reg_path,
             make("s1", "C:/dev/a", None, "2026-12-22T22:01:00-08:00"),
@@ -304,7 +357,7 @@ mod tests {
         assert_eq!(reg.sessions[1].slot, Some(1));
 
         // Explicit pin moves s1 to slot 2 and overwrites cleanly on Windows.
-        assert!(reg.set_slot("C:/dev/a", "s1", Some(2)));
+        assert!(reg.set_slot(r"C:\dev\a", "s1", Some(2)));
         assert!(!reg.set_slot("C:/dev/a", "s1", Some(9)));
         save_registry(&reg_path, &reg).unwrap();
 
