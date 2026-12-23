@@ -29,6 +29,7 @@ pub struct RepoPaths {
 pub struct CommitInfo {
     pub sha: String,
     pub short_sha: String,
+    pub parent_sha: Option<String>,
     pub time: String,
     pub tree: String,
     pub subject: String,
@@ -55,12 +56,7 @@ pub struct LiveRepoState {
 /// Discovers the working-tree root and per-worktree `--git-dir` for `dir`.
 pub fn discover_repo(dir: &Path) -> Option<RepoPaths> {
     let root = PathBuf::from(rev_parse(dir, "--show-toplevel")?);
-    let raw_git = PathBuf::from(rev_parse(dir, "--git-dir")?);
-    let git_dir = if raw_git.is_absolute() {
-        raw_git
-    } else {
-        dir.join(raw_git)
-    };
+    let git_dir = resolve_git_dir(dir)?;
     Some(RepoPaths { root, git_dir })
 }
 
@@ -116,11 +112,13 @@ pub fn recent_commits(repo: &Path, limit: usize) -> Vec<CommitInfo> {
     let Some(out) = git_stdout(
         repo,
         &[
+            "-c",
+            "core.quotepath=false",
             "log",
             "-n",
             &limit_s,
             "--name-only",
-            "--format=\x1e%H\x1f%h\x1f%cI\x1f%T\x1f%s",
+            "--format=\x1e%H\x1f%h\x1f%P\x1f%cI\x1f%T\x1f%s",
         ],
     ) else {
         return Vec::new();
@@ -128,7 +126,7 @@ pub fn recent_commits(repo: &Path, limit: usize) -> Vec<CommitInfo> {
     parse_log_with_files(&out)
 }
 
-/// Parses `git log --name-only --format=\x1e%H\x1f%h\x1f%cI\x1f%T\x1f%s` output.
+/// Parses `git log --name-only --format=\x1e%H\x1f%h\x1f%P\x1f%cI\x1f%T\x1f%s` output.
 pub fn parse_log_with_files(output: &str) -> Vec<CommitInfo> {
     output
         .split('\x1e')
@@ -136,9 +134,14 @@ pub fn parse_log_with_files(output: &str) -> Vec<CommitInfo> {
         .filter_map(|rec| {
             let mut lines = rec.lines();
             let header = lines.next()?;
-            let mut parts = header.splitn(5, '\x1f');
+            let mut parts = header.splitn(6, '\x1f');
             let sha = parts.next()?.to_string();
             let short_sha = parts.next()?.to_string();
+            let parent_sha = parts
+                .next()?
+                .split_whitespace()
+                .next()
+                .map(ToString::to_string);
             let time = parts.next()?.to_string();
             let tree = parts.next()?.to_string();
             let subject = parts.next()?.to_string();
@@ -150,6 +153,7 @@ pub fn parse_log_with_files(output: &str) -> Vec<CommitInfo> {
             Some(CommitInfo {
                 sha,
                 short_sha,
+                parent_sha,
                 time,
                 tree,
                 subject,
@@ -164,7 +168,18 @@ pub fn diff_numstat(repo: &Path, from_tree: &str, to_tree: &str) -> Vec<FileStat
     if from_tree == to_tree {
         return Vec::new();
     }
-    let Some(out) = git_stdout(repo, &["diff-tree", "-r", "--numstat", from_tree, to_tree]) else {
+    let Some(out) = git_stdout(
+        repo,
+        &[
+            "-c",
+            "core.quotepath=false",
+            "diff-tree",
+            "-r",
+            "--numstat",
+            from_tree,
+            to_tree,
+        ],
+    ) else {
         return Vec::new();
     };
     parse_numstat(&out)
@@ -180,7 +195,15 @@ pub fn diff_unified(
     if from_tree == to_tree {
         return Some(String::new());
     }
-    let mut args = vec!["diff-tree", "-p", "--unified=3", from_tree, to_tree];
+    let mut args = vec![
+        "-c",
+        "core.quotepath=false",
+        "diff-tree",
+        "-p",
+        "--unified=3",
+        from_tree,
+        to_tree,
+    ];
     if let Some(path) = file_path {
         args.push("--");
         args.push(path);

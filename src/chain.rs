@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::{
-    git::{CommitInfo, FileStat, LiveRepoState},
+    git::{CommitInfo, EMPTY_TREE_SHA, FileStat, LiveRepoState},
     protocol::{AttentionState, Event, EventPayload, GitSnapshot},
 };
 
@@ -97,9 +97,10 @@ pub struct PromptTurn {
 pub struct CommitLink {
     pub sha: String,
     pub short_sha: String,
+    /// Parent commit SHA for exact unified diffing (`None` only on a true root commit).
+    pub parent_sha: Option<String>,
     pub time: String,
     pub tree: String,
-    pub parent_tree: Option<String>,
     pub subject: String,
     pub files: Vec<String>,
     pub prompts: Vec<PromptTurn>,
@@ -173,16 +174,15 @@ impl SeamSummary {
     }
 }
 
-/// Raw check captured during event replay before freshness evaluation.
 #[derive(Debug, Clone)]
 struct RawCheck {
     time: String,
     cmd: String,
     passed: bool,
+    head: Option<String>,
     tree: Option<String>,
 }
 
-/// Raw prompt turn captured during event replay before commit attribution.
 #[derive(Debug, Clone)]
 struct RawTurn {
     time_start: String,
@@ -193,6 +193,14 @@ struct RawTurn {
     git_after: Option<GitSnapshot>,
     raw_checks: Vec<RawCheck>,
     in_progress: bool,
+}
+
+struct ReplayOutput {
+    turns: Vec<RawTurn>,
+    loose_checks: Vec<RawCheck>,
+    attention: AttentionState,
+    attention_reason: Option<String>,
+    inferred_harness: Option<String>,
 }
 
 /// Builds a `SessionChain` from recent commits (newest-first), ordered events, live repo state,
@@ -207,15 +215,12 @@ pub fn build_chain<F>(
 where
     F: Fn(&str, &str) -> Vec<FileStat>,
 {
-    // Filter to this session when a session_id is specified (prevents tangling concurrent sessions).
-    let scoped_events: Vec<&Event> = match meta.session_id.as_deref() {
+    let scoped: Vec<&Event> = match meta.session_id.as_deref() {
         Some(sid) => events.iter().filter(|e| e.session_id == sid).collect(),
         None => events.iter().collect(),
     };
-    let connected = !scoped_events.is_empty();
+    let connected = !scoped.is_empty();
     let safe_commit = commits_newest_first.first().cloned();
-
-    // Reverse to chronological (oldest → newest) for the chain spine.
     let chrono_commits: Vec<&CommitInfo> = commits_newest_first.iter().rev().collect();
     let commit_index: HashMap<&str, usize> = chrono_commits
         .iter()
@@ -223,133 +228,25 @@ where
         .map(|(i, c)| (c.sha.as_str(), i))
         .collect();
 
-    // Replay events into raw turns, loose checks, and latest attention state.
-    let (raw_turns, mut loose_checks, attention, attention_reason, inferred_harness) =
-        replay_events(&scoped_events);
+    let replay = replay_events(&scoped);
+    let turns = build_turns(&replay.turns, live, meta.shared_dir, &diff_fn);
+    let (commit_links, settled_files, active_prompts, mut active_raw_checks) =
+        partition_into_commits(&chrono_commits, &commit_index, turns, live.head.as_deref());
+    active_raw_checks.extend(replay.loose_checks);
 
-    // Evaluate seams between consecutive turns and compute per-turn files.
-    let mut turns: Vec<(PromptTurn, Vec<RawCheck>)> = Vec::with_capacity(raw_turns.len());
-    for (idx, raw) in raw_turns.iter().enumerate() {
-        let seam_before = if idx == 0 {
-            SeamStatus::Clean
-        } else {
-            compute_seam(
-                raw_turns[idx - 1].git_after.as_ref(),
-                raw.git_before.as_ref(),
-                meta.shared_dir,
-                &diff_fn,
-            )
-        };
-
-        let end_tree =
-            raw.git_after
+    let uncommitted_files = match live.tree.as_deref() {
+        Some(live_tree) => {
+            let base = safe_commit
                 .as_ref()
-                .and_then(|g| g.tree.as_deref())
-                .or(if raw.in_progress {
-                    live.tree.as_deref()
-                } else {
-                    None
-                });
-        let start_tree = raw.git_before.as_ref().and_then(|g| g.tree.as_deref());
-        let files = match (start_tree, end_tree) {
-            (Some(a), Some(b)) => diff_fn(a, b),
-            _ => Vec::new(),
-        };
-
-        let checks = evaluate_checks(&raw.raw_checks, end_tree);
-        turns.push((
-            PromptTurn {
-                time_start: raw.time_start.clone(),
-                time_end: raw.time_end.clone(),
-                harness: raw.harness.clone(),
-                prompt: raw.prompt.clone(),
-                git_before: raw.git_before.clone(),
-                git_after: raw.git_after.clone(),
-                seam_before,
-                files,
-                checks,
-                in_progress: raw.in_progress,
-            },
-            raw.raw_checks.clone(),
-        ));
-    }
-
-    // Partition turns into settled commits vs. active uncommitted work.
-    let mut commit_prompts: Vec<Vec<PromptTurn>> = vec![Vec::new(); chrono_commits.len()];
-    let mut commit_raw_checks: Vec<Vec<RawCheck>> = vec![Vec::new(); chrono_commits.len()];
-    let mut active_prompts: Vec<PromptTurn> = Vec::new();
-    let mut active_raw_checks: Vec<RawCheck> = Vec::new();
-
-    for (turn, rchecks) in turns {
-        if let Some(target_idx) =
-            attribute_to_commit(&turn, live.head.as_deref(), &chrono_commits, &commit_index)
-        {
-            commit_prompts[target_idx].push(turn);
-            commit_raw_checks[target_idx].extend(rchecks);
-        } else {
-            active_prompts.push(turn);
-            active_raw_checks.extend(rchecks);
+                .map(|c| c.tree.as_str())
+                .unwrap_or(EMPTY_TREE_SHA);
+            diff_fn(base, live_tree)
         }
-    }
-    active_raw_checks.append(&mut loose_checks);
-
-    // Build settled CommitLinks.
-    let mut settled_file_origin: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let mut commit_links = Vec::with_capacity(chrono_commits.len());
-    for (i, c) in chrono_commits.iter().enumerate() {
-        let parent_tree = i.checked_sub(1).map(|p| chrono_commits[p].tree.clone());
-        let checks = evaluate_checks(&commit_raw_checks[i], Some(c.tree.as_str()));
-        let check_summary = summarize_checks(&checks);
-        let prompts = std::mem::take(&mut commit_prompts[i]);
-
-        // Only commits that had session prompts count as "settled in this session" for overlap.
-        if !prompts.is_empty() {
-            for f in &c.files {
-                settled_file_origin
-                    .entry(f.clone())
-                    .or_insert_with(|| (c.short_sha.clone(), c.subject.clone()));
-            }
-        }
-
-        commit_links.push(CommitLink {
-            sha: c.sha.clone(),
-            short_sha: c.short_sha.clone(),
-            time: c.time.clone(),
-            tree: c.tree.clone(),
-            parent_tree,
-            subject: c.subject.clone(),
-            files: c.files.clone(),
-            prompts,
-            checks,
-            check_summary,
-        });
-    }
-
-    // Live working-tree files vs. HEAD commit tree.
-    let uncommitted_files = match (
-        safe_commit.as_ref().map(|c| c.tree.as_str()),
-        live.tree.as_deref(),
-    ) {
-        (Some(head_tree), Some(live_tree)) => diff_fn(head_tree, live_tree),
-        _ => Vec::new(),
+        None => Vec::new(),
     };
 
-    // Live seam: gap after the most recent completed turn vs. current live working tree.
-    let live_seam = compute_live_seam(&raw_turns, live, connected, meta.shared_dir, &diff_fn);
-
-    // Overlap: active uncommitted files that were already settled in an earlier session commit.
-    let overlaps = uncommitted_files
-        .iter()
-        .filter_map(|f| {
-            let (sha, subject) = settled_file_origin.get(&f.path)?;
-            Some(SettledOverlap {
-                path: f.path.clone(),
-                settled_sha: sha.clone(),
-                settled_subject: subject.clone(),
-            })
-        })
-        .collect();
-
+    let live_seam = compute_live_seam(&replay.turns, live, connected, meta.shared_dir, &diff_fn);
+    let overlaps = find_overlaps(&uncommitted_files, &settled_files);
     let active_checks = evaluate_checks(&active_raw_checks, live.tree.as_deref());
     let active_check_summary = summarize_checks(&active_checks);
     let heading = active_prompts
@@ -366,18 +263,17 @@ where
         checks: active_checks,
         check_summary: active_check_summary,
     };
-
     let seam_summary = summarize_seams(&commit_links, &active, connected);
 
     SessionChain {
         branch: live.branch.clone(),
-        harness: meta.harness.clone().or(inferred_harness),
+        harness: meta.harness.clone().or(replay.inferred_harness),
         session_id: meta.session_id.clone(),
         connected,
         shared_dir: meta.shared_dir,
         skipped_event_lines: meta.skipped_event_lines,
-        attention,
-        attention_reason,
+        attention: replay.attention,
+        attention_reason: replay.attention_reason,
         safe_commit,
         commits: commit_links,
         active,
@@ -385,27 +281,18 @@ where
     }
 }
 
-fn replay_events(
-    events: &[&Event],
-) -> (
-    Vec<RawTurn>,
-    Vec<RawCheck>,
-    AttentionState,
-    Option<String>,
-    Option<String>,
-) {
+fn replay_events(events: &[&Event]) -> ReplayOutput {
     let mut turns: Vec<RawTurn> = Vec::new();
     let mut loose_checks: Vec<RawCheck> = Vec::new();
     let mut attention = AttentionState::Idle;
     let mut attention_reason: Option<String> = None;
-    let mut harness: Option<String> = None;
+    let mut inferred_harness: Option<String> = None;
 
     for event in events {
-        harness = Some(event.harness.clone());
+        inferred_harness = Some(event.harness.clone());
         match &event.payload {
             EventPayload::SessionStart => {}
             EventPayload::PromptStart { prompt, git } => {
-                // Close any dangling previous turn honestly instead of merging prompts.
                 if let Some(prev) = turns.last_mut()
                     && prev.in_progress
                 {
@@ -440,9 +327,12 @@ fn replay_events(
                     time: event.time.clone(),
                     cmd: cmd.clone(),
                     passed: *passed,
+                    head: git.as_ref().and_then(|g| g.head.clone()),
                     tree: git.as_ref().and_then(|g| g.tree.clone()),
                 };
-                if let Some(cur) = turns.last_mut() {
+                if let Some(cur) = turns.last_mut()
+                    && check_belongs_to_turn(cur, &raw)
+                {
                     cur.raw_checks.push(raw);
                 } else {
                     loose_checks.push(raw);
@@ -455,7 +345,170 @@ fn replay_events(
         }
     }
 
-    (turns, loose_checks, attention, attention_reason, harness)
+    ReplayOutput {
+        turns,
+        loose_checks,
+        attention,
+        attention_reason,
+        inferred_harness,
+    }
+}
+
+/// Attaches a check to the latest turn if that turn is still running or shares the same HEAD.
+/// Post-commit manual checks on a newer HEAD stay in `loose_checks` (Active).
+fn check_belongs_to_turn(turn: &RawTurn, check: &RawCheck) -> bool {
+    if turn.in_progress {
+        return true;
+    }
+    let turn_head = turn
+        .git_after
+        .as_ref()
+        .or(turn.git_before.as_ref())
+        .and_then(|g| g.head.as_deref());
+    match (turn_head, check.head.as_deref()) {
+        (Some(th), Some(ch)) => th == ch,
+        _ => true,
+    }
+}
+
+fn build_turns<F>(
+    raw_turns: &[RawTurn],
+    live: &LiveRepoState,
+    shared_dir: bool,
+    diff_fn: &F,
+) -> Vec<(PromptTurn, Vec<RawCheck>)>
+where
+    F: Fn(&str, &str) -> Vec<FileStat>,
+{
+    let mut out = Vec::with_capacity(raw_turns.len());
+    for (idx, raw) in raw_turns.iter().enumerate() {
+        let seam_before = if idx == 0 {
+            SeamStatus::Clean
+        } else {
+            compute_seam(
+                raw_turns[idx - 1].git_after.as_ref(),
+                raw.git_before.as_ref(),
+                shared_dir,
+                diff_fn,
+            )
+        };
+
+        let end_tree =
+            raw.git_after
+                .as_ref()
+                .and_then(|g| g.tree.as_deref())
+                .or(if raw.in_progress {
+                    live.tree.as_deref()
+                } else {
+                    None
+                });
+        let start_tree = raw.git_before.as_ref().and_then(|g| g.tree.as_deref());
+        let files = match (start_tree, end_tree) {
+            (Some(a), Some(b)) => diff_fn(a, b),
+            _ => Vec::new(),
+        };
+
+        let checks = evaluate_checks(&raw.raw_checks, end_tree);
+        out.push((
+            PromptTurn {
+                time_start: raw.time_start.clone(),
+                time_end: raw.time_end.clone(),
+                harness: raw.harness.clone(),
+                prompt: raw.prompt.clone(),
+                git_before: raw.git_before.clone(),
+                git_after: raw.git_after.clone(),
+                seam_before,
+                files,
+                checks,
+                in_progress: raw.in_progress,
+            },
+            raw.raw_checks.clone(),
+        ));
+    }
+    out
+}
+
+type PartitionResult = (
+    Vec<CommitLink>,
+    BTreeMap<String, (String, String)>,
+    Vec<PromptTurn>,
+    Vec<RawCheck>,
+);
+
+fn partition_into_commits(
+    chrono_commits: &[&CommitInfo],
+    commit_index: &HashMap<&str, usize>,
+    turns: Vec<(PromptTurn, Vec<RawCheck>)>,
+    live_head: Option<&str>,
+) -> PartitionResult {
+    let mut commit_prompts: Vec<Vec<PromptTurn>> = vec![Vec::new(); chrono_commits.len()];
+    let mut commit_raw_checks: Vec<Vec<RawCheck>> = vec![Vec::new(); chrono_commits.len()];
+    let mut active_prompts: Vec<PromptTurn> = Vec::new();
+    let mut active_raw_checks: Vec<RawCheck> = Vec::new();
+
+    for (turn, rchecks) in turns {
+        if let Some(target_idx) =
+            attribute_to_commit(&turn, live_head, chrono_commits, commit_index)
+        {
+            commit_prompts[target_idx].push(turn);
+            commit_raw_checks[target_idx].extend(rchecks);
+        } else {
+            active_prompts.push(turn);
+            active_raw_checks.extend(rchecks);
+        }
+    }
+
+    // Track the most recent session commit that settled each file path.
+    let mut settled_files: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut commit_links = Vec::with_capacity(chrono_commits.len());
+    for (i, c) in chrono_commits.iter().enumerate() {
+        let checks = evaluate_checks(&commit_raw_checks[i], Some(c.tree.as_str()));
+        let check_summary = summarize_checks(&checks);
+        let prompts = std::mem::take(&mut commit_prompts[i]);
+
+        if !prompts.is_empty() {
+            for f in &c.files {
+                settled_files.insert(f.clone(), (c.short_sha.clone(), c.subject.clone()));
+            }
+        }
+
+        commit_links.push(CommitLink {
+            sha: c.sha.clone(),
+            short_sha: c.short_sha.clone(),
+            parent_sha: c.parent_sha.clone(),
+            time: c.time.clone(),
+            tree: c.tree.clone(),
+            subject: c.subject.clone(),
+            files: c.files.clone(),
+            prompts,
+            checks,
+            check_summary,
+        });
+    }
+
+    (
+        commit_links,
+        settled_files,
+        active_prompts,
+        active_raw_checks,
+    )
+}
+
+fn find_overlaps(
+    uncommitted: &[FileStat],
+    settled_files: &BTreeMap<String, (String, String)>,
+) -> Vec<SettledOverlap> {
+    uncommitted
+        .iter()
+        .filter_map(|f| {
+            let (sha, subject) = settled_files.get(&f.path)?;
+            Some(SettledOverlap {
+                path: f.path.clone(),
+                settled_sha: sha.clone(),
+                settled_subject: subject.clone(),
+            })
+        })
+        .collect()
 }
 
 /// Decides whether a turn's work landed in an existing settled commit or remains active.
@@ -561,6 +614,9 @@ where
     )
 }
 
+/// Evaluates each check conservatively against `target_tree`:
+/// - Exact tree match → `Passed` / `Failed`
+/// - Different or missing tree → `Stale { passed }` (never falsely claims `Passed`)
 fn evaluate_checks(raw: &[RawCheck], target_tree: Option<&str>) -> Vec<CheckRecord> {
     raw.iter()
         .map(|c| {
@@ -656,10 +712,17 @@ mod tests {
     use super::*;
     use crate::protocol::PROTOCOL_VERSION;
 
-    fn commit(sha: &str, tree: &str, subject: &str, files: &[&str]) -> CommitInfo {
+    fn commit(
+        sha: &str,
+        parent: Option<&str>,
+        tree: &str,
+        subject: &str,
+        files: &[&str],
+    ) -> CommitInfo {
         CommitInfo {
             sha: sha.to_string(),
             short_sha: sha.chars().take(7).collect(),
+            parent_sha: parent.map(ToString::to_string),
             time: "2026-12-22T21:35:00-08:00".to_string(),
             tree: tree.to_string(),
             subject: subject.to_string(),
@@ -697,7 +760,7 @@ mod tests {
 
     #[test]
     fn zero_harness_mode_shows_commits_and_marks_seams_and_checks_unchecked() {
-        let commits = vec![commit("c100000", "t1", "Start app", &["src/main.rs"])];
+        let commits = vec![commit("c100000", None, "t1", "Start app", &["src/main.rs"])];
         let live = LiveRepoState {
             branch: Some("main".to_string()),
             head: Some("c100000".to_string()),
@@ -719,15 +782,19 @@ mod tests {
 
     #[test]
     fn seals_prompts_into_commit_detects_clean_and_changed_seams_and_overlap() {
-        // Chronological commits: c1 (initial) -> c2 (settled prompt 1).
         let commits_newest_first = vec![
-            commit("c200000", "t2", "Add parser", &["src/protocol.rs"]),
-            commit("c100000", "t1", "Initial", &["src/main.rs"]),
+            commit(
+                "c200000",
+                Some("c100000"),
+                "t2",
+                "Add parser",
+                &["src/protocol.rs"],
+            ),
+            commit("c100000", None, "t1", "Initial", &["src/main.rs"]),
         ];
 
         let events = vec![
             ev("2026-12-22T21:30:00-08:00", EventPayload::SessionStart),
-            // Turn 1: worked on c1 -> produced t2 -> user committed c2.
             ev(
                 "2026-12-22T21:31:00-08:00",
                 EventPayload::PromptStart {
@@ -749,8 +816,6 @@ mod tests {
                     git: snap("c100000", "t2"),
                 },
             ),
-            // Gap: user committed c2 (tree t2), then manually edited src/ui.rs -> t2_gap!
-            // Turn 2: starts on c2 at t2_gap, edits src/protocol.rs (settled in c2!) -> t3.
             ev(
                 "2026-12-22T21:38:00-08:00",
                 EventPayload::PromptStart {
@@ -796,14 +861,12 @@ mod tests {
         assert!(chain.connected);
         assert_eq!(chain.commits.len(), 2);
 
-        // Turn 1 sealed into c2 with passing check (t2 == c2.tree).
         let c2 = &chain.commits[1];
         assert_eq!(c2.sha, "c200000");
+        assert_eq!(c2.parent_sha.as_deref(), Some("c100000"));
         assert_eq!(c2.prompts.len(), 1);
-        assert_eq!(c2.prompts[0].prompt, "Build protocol parser");
         assert_eq!(c2.check_summary, CheckStatus::Passed);
 
-        // Turn 2 stays active, detects gap edit between Turn 1 and Turn 2, and stale check!
         assert_eq!(chain.active.prompts.len(), 1);
         assert_eq!(chain.active.heading.as_deref(), Some("Tweak UI and parser"));
         assert!(matches!(
@@ -818,7 +881,6 @@ mod tests {
         assert_eq!(chain.active.live_seam, SeamStatus::Clean);
         assert_eq!(chain.seam_summary, SeamSummary::Changed(1));
 
-        // Overlap flags src/protocol.rs because c2 settled it in this session.
         assert_eq!(chain.active.overlaps.len(), 1);
         assert_eq!(chain.active.overlaps[0].path, "src/protocol.rs");
         assert_eq!(chain.active.overlaps[0].settled_sha, "c200000");
@@ -826,7 +888,7 @@ mod tests {
 
     #[test]
     fn shared_dir_marks_differing_seam_ambiguous_instead_of_false_alarm() {
-        let commits = vec![commit("c100000", "t1", "Initial", &["a.rs"])];
+        let commits = vec![commit("c100000", None, "t1", "Initial", &["a.rs"])];
         let events = vec![
             ev(
                 "2026-12-22T21:30:00-08:00",
@@ -876,8 +938,8 @@ mod tests {
     #[test]
     fn commit_created_cleanly_between_turns_is_a_clean_seam() {
         let commits_newest_first = vec![
-            commit("c200000", "t2", "Commit 1", &["a.rs"]),
-            commit("c100000", "t1", "Initial", &["init.rs"]),
+            commit("c200000", Some("c100000"), "t2", "Commit 1", &["a.rs"]),
+            commit("c100000", None, "t1", "Initial", &["init.rs"]),
         ];
         let events = vec![
             ev(
@@ -893,7 +955,6 @@ mod tests {
                     git: snap("c100000", "t2"),
                 },
             ),
-            // User committed c2 (tree is still t2!) then started Work 2.
             ev(
                 "2026-12-22T21:32:00-08:00",
                 EventPayload::PromptStart {
@@ -926,9 +987,8 @@ mod tests {
 
     #[test]
     fn detects_live_drift_after_last_prompt_and_dangling_crashed_turn() {
-        let commits = vec![commit("c100000", "t1", "Initial", &["a.rs"])];
+        let commits = vec![commit("c100000", None, "t1", "Initial", &["a.rs"])];
         let events = vec![
-            // Crashed turn: prompt_start without prompt_end.
             ev(
                 "2026-12-22T21:30:00-08:00",
                 EventPayload::PromptStart {
@@ -936,7 +996,6 @@ mod tests {
                     git: snap("c100000", "t1"),
                 },
             ),
-            // Next turn starts cleanly, ends at t2.
             ev(
                 "2026-12-22T21:35:00-08:00",
                 EventPayload::PromptStart {
@@ -951,7 +1010,6 @@ mod tests {
                 },
             ),
         ];
-        // Live working tree drifted to t2_live after the last prompt ended!
         let live = LiveRepoState {
             branch: Some("main".to_string()),
             head: Some("c100000".to_string()),
@@ -985,8 +1043,14 @@ mod tests {
     #[test]
     fn filters_events_by_session_id_and_keeps_uncommitted_remainder_visible() {
         let commits_newest_first = vec![
-            commit("c200000", "t2", "Partial commit", &["a.rs"]),
-            commit("c100000", "t1", "Initial", &["init.rs"]),
+            commit(
+                "c200000",
+                Some("c100000"),
+                "t2",
+                "Partial commit",
+                &["a.rs"],
+            ),
+            commit("c100000", None, "t1", "Initial", &["init.rs"]),
         ];
         let mut other_session_ev = ev(
             "2026-12-22T21:32:00-08:00",
@@ -1013,7 +1077,6 @@ mod tests {
             ),
             other_session_ev,
         ];
-        // User staged only a.rs -> committed c2 (tree t2), leaving leftover.rs dirty in t2_dirty.
         let live = LiveRepoState {
             branch: Some("main".to_string()),
             head: Some("c200000".to_string()),
@@ -1032,12 +1095,78 @@ mod tests {
             }
         });
 
-        // s2's prompt was ignored; s1's prompt sealed into c2; leftover.rs stays visible in Active.
         assert_eq!(chain.commits[1].prompts.len(), 1);
         assert!(chain.active.prompts.is_empty());
         assert_eq!(chain.active.uncommitted_files.len(), 1);
         assert_eq!(chain.active.uncommitted_files[0].path, "leftover.rs");
         assert_eq!(chain.active.heading.as_deref(), Some("Uncommitted changes"));
         assert!(!chain.active.is_empty());
+    }
+
+    #[test]
+    fn unborn_branch_shows_uncommitted_files_against_empty_tree() {
+        let live = LiveRepoState {
+            branch: Some("main".to_string()),
+            head: None,
+            tree: Some("t_draft".to_string()),
+        };
+        let chain = build_chain(&[], &[], &live, &SessionMeta::default(), |from, to| {
+            if from == EMPTY_TREE_SHA && to == "t_draft" {
+                vec![stat("draft.rs")]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(chain.active.uncommitted_files.len(), 1);
+        assert_eq!(chain.active.uncommitted_files[0].path, "draft.rs");
+        assert_eq!(chain.active.heading.as_deref(), Some("Uncommitted changes"));
+    }
+
+    #[test]
+    fn post_commit_check_on_new_head_attaches_to_active_not_sealed_commit() {
+        let commits_newest_first = vec![
+            commit("c200000", Some("c100000"), "t2", "Settled", &["a.rs"]),
+            commit("c100000", None, "t1", "Initial", &["init.rs"]),
+        ];
+        let events = vec![
+            ev(
+                "2026-12-22T21:30:00-08:00",
+                EventPayload::PromptStart {
+                    prompt: "First".to_string(),
+                    git: snap("c100000", "t1"),
+                },
+            ),
+            ev(
+                "2026-12-22T21:31:00-08:00",
+                EventPayload::PromptEnd {
+                    git: snap("c100000", "t2"),
+                },
+            ),
+            // User committed c2, edited a file to t3, and ran cargo test manually on c2!
+            ev(
+                "2026-12-22T21:35:00-08:00",
+                EventPayload::Check {
+                    cmd: "cargo test".to_string(),
+                    passed: true,
+                    git: snap("c200000", "t3"),
+                },
+            ),
+        ];
+        let live = LiveRepoState {
+            branch: Some("main".to_string()),
+            head: Some("c200000".to_string()),
+            tree: Some("t3".to_string()),
+        };
+
+        let chain = build_chain(
+            &commits_newest_first,
+            &events,
+            &live,
+            &SessionMeta::default(),
+            |_, _| Vec::new(),
+        );
+        // Sealed commit c2 stays NotChecked (no test ran before commit); Active gets Passed!
+        assert_eq!(chain.commits[1].check_summary, CheckStatus::NotChecked);
+        assert_eq!(chain.active.check_summary, CheckStatus::Passed);
     }
 }
