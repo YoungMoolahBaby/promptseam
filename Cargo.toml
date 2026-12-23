@@ -1,0 +1,10 @@
+[package]
+name = "clearhead"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "A terminal app for keeping a clear head, and knowing what to trust, while working with coding agents"
+publish = false
+
+[dependencies]
+ratatui = "0.30.2"
