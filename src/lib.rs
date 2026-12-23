@@ -1,5 +1,6 @@
 //! clearhead: a calm, honest companion for coding agents.
 
+pub mod app;
 pub mod chain;
 pub mod emit;
 pub mod git;

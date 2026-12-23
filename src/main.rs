@@ -1,9 +1,12 @@
 //! clearhead: a calm screen to keep beside your coding agents.
 
-use std::process::ExitCode;
+use std::{process::ExitCode, time::Duration};
 
-use clearhead::{emit, ui};
+use clearhead::{app::App, emit, store, ui};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+/// Quiet disk-check cadence when idle. Nothing moves unless a file actually changed on disk.
+const POLL_INTERVAL: Duration = Duration::from_millis(1000);
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -39,48 +42,118 @@ fn main() -> ExitCode {
 }
 
 fn run_tui() -> std::io::Result<()> {
+    let cwd = std::env::current_dir()?;
+    let mut app = App::load(cwd, store::registry_path());
+    let mut dirty = true;
+
     ratatui::run(|terminal| {
         loop {
-            terminal.draw(ui::draw)?;
-            // Waits for input: nothing on this screen moves by itself.
-            if let Event::Key(key) = event::read()?
-                && is_quit(key)
-            {
-                return Ok(());
+            if dirty {
+                terminal.draw(|frame| ui::draw(frame, &app))?;
+                dirty = false;
+            }
+
+            if event::poll(POLL_INTERVAL)? {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        if handle_key(&mut app, key) {
+                            return Ok(());
+                        }
+                        dirty = true;
+                    }
+                    Event::Resize(_, _) => {
+                        dirty = true;
+                    }
+                    _ => {}
+                }
+            } else if app.has_disk_changes() {
+                app.refresh();
+                dirty = true;
             }
         }
     })
 }
 
-/// `q`, Esc or Ctrl+C. Windows also reports key releases, which must not count.
-fn is_quit(key: KeyEvent) -> bool {
+/// Processes one key press. Returns `true` when the user wants to quit.
+fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     if key.kind != KeyEventKind::Press {
         return false;
     }
-    match key.code {
-        KeyCode::Char('q') | KeyCode::Esc => true,
-        KeyCode::Char('c') => key.modifiers.contains(KeyModifiers::CONTROL),
-        _ => false,
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        return true;
     }
+    match key.code {
+        KeyCode::Char('q') => return true,
+        KeyCode::Esc => {
+            if !app.close_diff() {
+                return true;
+            }
+        }
+        KeyCode::Up | KeyCode::Char('k') => app.move_selection(-1),
+        KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
+        KeyCode::PageUp => app.move_selection(-10),
+        KeyCode::PageDown => app.move_selection(10),
+        KeyCode::Enter => app.expand_or_open(),
+        KeyCode::Right | KeyCode::Char('l') => app.expand_right(),
+        KeyCode::Left | KeyCode::Char('h') => app.collapse_or_parent(),
+        KeyCode::Char('d') => app.toggle_diff(),
+        KeyCode::Char('r') => app.refresh(),
+        KeyCode::Char('[') => app.shift_slot(-1),
+        KeyCode::Char(']') => app.shift_slot(1),
+        KeyCode::Char('1') => app.select_session(0),
+        KeyCode::Char('2') => app.select_session(1),
+        KeyCode::Char('3') => app.select_session(2),
+        KeyCode::Char('4') => app.select_session(3),
+        _ => {}
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clearhead::app::DiffView;
 
     #[test]
-    fn quits_on_the_right_keys_only() {
+    fn quits_on_right_keys_and_esc_closes_diff_before_quitting() {
+        let mut app = App::from_sessions(Vec::new());
         let press = |code, modifiers| KeyEvent::new(code, modifiers);
-        assert!(is_quit(press(KeyCode::Char('q'), KeyModifiers::NONE)));
-        assert!(is_quit(press(KeyCode::Esc, KeyModifiers::NONE)));
-        assert!(is_quit(press(KeyCode::Char('c'), KeyModifiers::CONTROL)));
-        assert!(!is_quit(press(KeyCode::Char('c'), KeyModifiers::NONE)));
 
+        assert!(handle_key(
+            &mut app,
+            press(KeyCode::Char('q'), KeyModifiers::NONE)
+        ));
+        assert!(handle_key(
+            &mut app,
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL)
+        ));
+        assert!(!handle_key(
+            &mut app,
+            press(KeyCode::Char('c'), KeyModifiers::NONE)
+        ));
+
+        // Esc closes inline diff first; second Esc quits.
+        app.diff = Some(DiffView {
+            title: "t".to_string(),
+            lines: vec![],
+            scroll: 0,
+        });
+        assert!(!handle_key(
+            &mut app,
+            press(KeyCode::Esc, KeyModifiers::NONE)
+        ));
+        assert!(app.diff.is_none());
+        assert!(handle_key(
+            &mut app,
+            press(KeyCode::Esc, KeyModifiers::NONE)
+        ));
+
+        // Windows key releases must never trigger actions.
         let release = KeyEvent::new_with_kind(
             KeyCode::Char('q'),
             KeyModifiers::NONE,
             KeyEventKind::Release,
         );
-        assert!(!is_quit(release));
+        assert!(!handle_key(&mut app, release));
     }
 }

@@ -140,6 +140,7 @@ pub struct SessionMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionChain {
     pub branch: Option<String>,
+    pub live_tree: Option<String>,
     pub harness: Option<String>,
     pub session_id: Option<String>,
     pub connected: bool,
@@ -267,6 +268,7 @@ where
 
     SessionChain {
         branch: live.branch.clone(),
+        live_tree: live.tree.clone(),
         harness: meta.harness.clone().or(replay.inferred_harness),
         session_id: meta.session_id.clone(),
         connected,
