@@ -1,10 +1,44 @@
 //! clearhead: a calm screen to keep beside your coding agents.
 
-mod ui;
+use std::process::ExitCode;
 
+use clearhead::{emit, ui};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-fn main() -> std::io::Result<()> {
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(cmd) = args.first().map(String::as_str) {
+        match cmd {
+            "emit" => {
+                return match emit::run_emit(&args[1..]) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("clearhead emit: {err}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            "-h" | "--help" | "help" => {
+                print!("{}", emit::USAGE);
+                return ExitCode::SUCCESS;
+            }
+            other => {
+                eprintln!("clearhead: unknown command '{other}'\n\n{}", emit::USAGE);
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    match run_tui() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("clearhead: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_tui() -> std::io::Result<()> {
     ratatui::run(|terminal| {
         loop {
             terminal.draw(ui::draw)?;
