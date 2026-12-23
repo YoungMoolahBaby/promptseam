@@ -124,10 +124,61 @@ fn claude_and_gemini_ingest_build_verified_chains_with_real_git_snapshots() {
     assert_eq!(chain.active.check_summary, CheckStatus::Passed);
     assert_eq!(chain.active.live_seam, SeamStatus::Clean);
 
-    // 2. Malformed stdin still exits 0 and prints {} (fail-open contract).
+    // 2. Full Gemini CLI flow in a second repo: BeforeAgent -> edit -> AfterTool fail -> AfterAgent.
+    let (root2, _, repo2) = temp_repo("gemini-flow");
+    let cwd2 = store::normalize_path(&repo2);
+    assert_eq!(
+        run_ingest(
+            &home,
+            "gemini",
+            "SessionStart",
+            &format!(r#"{{"session_id":"g1","cwd":"{cwd2}","hook_event_name":"SessionStart"}}"#)
+        ),
+        "{}"
+    );
+    assert_eq!(
+        run_ingest(
+            &home,
+            "gemini",
+            "BeforeAgent",
+            &format!(
+                r#"{{"session_id":"g1","cwd":"{cwd2}","hook_event_name":"BeforeAgent","prompt":"Add three()"}}"#
+            )
+        ),
+        "{}"
+    );
+    fs::write(repo2.join("lib.rs"), "pub fn three() -> i32 { 3 }\n").unwrap();
+    run_ingest(
+        &home,
+        "gemini",
+        "AfterTool",
+        &format!(
+            r#"{{"session_id":"g1","cwd":"{cwd2}","hook_event_name":"AfterTool","tool_name":"run_shell_command","tool_input":{{"command":"cargo test"}},"tool_response":{{"exitCode":1}}}}"#
+        ),
+    );
+    run_ingest(
+        &home,
+        "gemini",
+        "AfterAgent",
+        &format!(r#"{{"session_id":"g1","cwd":"{cwd2}","hook_event_name":"AfterAgent"}}"#),
+    );
+
+    // App discovers BOTH sessions (Claude + Gemini) from the shared global registry!
+    let multi = App::load(repo.clone(), Some(home.join("sessions.json")));
+    assert_eq!(multi.sessions.len(), 2);
+    let gem = multi
+        .sessions
+        .iter()
+        .find(|s| s.chain.harness.as_deref() == Some("gemini"))
+        .unwrap();
+    assert_eq!(gem.chain.active.prompts.len(), 1);
+    assert_eq!(gem.chain.active.check_summary, CheckStatus::Failed);
+    assert_eq!(gem.chain.active.live_seam, SeamStatus::Clean);
+
+    // 3. Malformed stdin still exits 0 and prints {} (fail-open contract).
     assert_eq!(run_ingest(&home, "gemini", "BeforeAgent", "{broken"), "{}");
 
-    // 3. `clearhead setup` prints both Claude & Gemini configs.
+    // 4. `clearhead setup` prints both Claude & Gemini configs.
     let setup = Command::new(env!("CARGO_BIN_EXE_clearhead"))
         .args(["setup", "all"])
         .output()
@@ -138,4 +189,5 @@ fn claude_and_gemini_ingest_build_verified_chains_with_real_git_snapshots() {
     assert!(text.contains("clearhead ingest gemini BeforeAgent"));
 
     let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&root2);
 }

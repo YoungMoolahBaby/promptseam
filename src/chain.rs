@@ -335,6 +335,10 @@ fn replay_events(events: &[&Event]) -> ReplayOutput {
                 if let Some(cur) = turns.last_mut()
                     && check_belongs_to_turn(cur, &raw)
                 {
+                    if cur.in_progress && attention == AttentionState::Waiting {
+                        attention = AttentionState::Working;
+                        attention_reason = None;
+                    }
                     cur.raw_checks.push(raw);
                 } else {
                     loose_checks.push(raw);

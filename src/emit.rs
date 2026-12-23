@@ -9,7 +9,7 @@ use std::{
 };
 
 use crate::{
-    git,
+    adapters, git,
     protocol::{
         self, AttentionState, Event, EventPayload, GitSnapshot, PROTOCOL_VERSION, validate_slot,
     },
@@ -253,7 +253,10 @@ pub fn run_emit(args: &[String]) -> Result<(), String> {
                 .git_dir
                 .clone()
                 .or_else(|| discovered.map(|d| d.git_dir));
-            let payload = attach_auto_snapshot(req.payload, &repo_root, git_dir_hint.as_deref());
+            let payload = match git_dir_hint.as_deref() {
+                Some(gd) => adapters::attach_snapshot(req.payload, &repo_root, gd),
+                None => req.payload,
+            };
             let event = Event {
                 v: PROTOCOL_VERSION,
                 time: req.time.unwrap_or_else(protocol::now_rfc3339),
@@ -280,38 +283,6 @@ pub fn run_emit(args: &[String]) -> Result<(), String> {
     };
 
     store::persist_event(&git_dir, &event).map_err(|e| format!("failed storing event: {e}"))
-}
-
-/// Fills in an automatic shadow Git snapshot on state-bearing events when caller omitted `--head`/`--tree`.
-fn attach_auto_snapshot(
-    payload: EventPayload,
-    repo_root: &std::path::Path,
-    git_dir: Option<&std::path::Path>,
-) -> EventPayload {
-    let Some(gd) = git_dir else {
-        return payload;
-    };
-    let take_snap = || {
-        let snap = git::snapshot_working_tree(repo_root, gd);
-        (!snap.is_empty()).then_some(snap)
-    };
-    match payload {
-        EventPayload::PromptStart { prompt, git: None } => EventPayload::PromptStart {
-            prompt,
-            git: take_snap(),
-        },
-        EventPayload::PromptEnd { git: None } => EventPayload::PromptEnd { git: take_snap() },
-        EventPayload::Check {
-            cmd,
-            passed,
-            git: None,
-        } => EventPayload::Check {
-            cmd,
-            passed,
-            git: take_snap(),
-        },
-        other => other,
-    }
 }
 
 #[cfg(test)]

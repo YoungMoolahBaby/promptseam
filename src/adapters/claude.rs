@@ -1,11 +1,11 @@
 //! Claude Code hook payload translator (pure JSON -> Clearhead Protocol v1).
 
-use std::path::PathBuf;
-
 use serde_json::Value;
 
 use crate::{
-    adapters::{TranslatedEvent, classify_check_command},
+    adapters::{
+        TranslatedEvent, classify_check_command, parse_hook_envelope, response_indicates_failure,
+    },
     protocol::{AttentionState, EventPayload},
 };
 
@@ -15,40 +15,20 @@ pub fn translate(
     event_hint: Option<&str>,
     raw_json: &str,
 ) -> Result<Option<TranslatedEvent>, String> {
-    let trimmed = raw_json.trim();
-    if trimmed.is_empty() {
+    let Some(env) = parse_hook_envelope(event_hint, raw_json, "claude-default")? else {
         return Ok(None);
-    }
-    let val: Value = serde_json::from_str(trimmed).map_err(|e| format!("invalid json: {e}"))?;
+    };
 
-    let hook = val
-        .get("hook_event_name")
-        .and_then(Value::as_str)
-        .or(event_hint)
-        .ok_or_else(|| "missing hook_event_name".to_string())?;
-    let session_id = val
-        .get("session_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("claude-default")
-        .to_string();
-    let cwd = val
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .ok_or_else(|| "missing cwd".to_string())?;
-
-    let payload = match hook {
+    let payload = match env.hook.as_str() {
         "SessionStart" => EventPayload::SessionStart,
         "UserPromptSubmit" => {
-            let prompt = val
+            let Some(prompt) = env
+                .raw
                 .get("prompt")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let Some(prompt) = prompt else {
+                .filter(|s| !s.is_empty())
+            else {
                 return Ok(None);
             };
             EventPayload::PromptStart {
@@ -58,9 +38,10 @@ pub fn translate(
         }
         "Stop" => EventPayload::PromptEnd { git: None },
         "Notification" => {
-            let reason = val
+            let reason = env
+                .raw
                 .get("message")
-                .or_else(|| val.get("title"))
+                .or_else(|| env.raw.get("title"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -71,22 +52,27 @@ pub fn translate(
             }
         }
         "PermissionRequest" => {
-            let tool = val.get("tool_name").and_then(Value::as_str);
-            let reason = match tool {
-                Some(t) if !t.trim().is_empty() => Some(format!("Approve {t}")),
-                _ => val
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .or_else(|| Some("Permission requested".to_string())),
-            };
+            let reason = env
+                .raw
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|t| format!("Approve {t}"))
+                .or_else(|| {
+                    env.raw
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .or_else(|| Some("Permission requested".to_string()));
             EventPayload::Attention {
                 state: AttentionState::Waiting,
                 reason,
             }
         }
         "PostToolUse" | "PostToolUseFailure" => {
-            let Some(check) = extract_bash_check(&val, hook == "PostToolUseFailure") else {
+            let Some(check) = extract_bash_check(&env.raw, env.hook == "PostToolUseFailure") else {
                 return Ok(None);
             };
             check
@@ -96,9 +82,9 @@ pub fn translate(
 
     Ok(Some(TranslatedEvent {
         harness: "claude",
-        session_id,
-        cwd,
-        time: None,
+        session_id: env.session_id,
+        cwd: env.cwd,
+        time: env.time,
         payload,
     }))
 }
@@ -113,40 +99,13 @@ fn extract_bash_check(val: &Value, is_failure_hook: bool) -> Option<EventPayload
         .and_then(|v| v.get("command"))
         .and_then(Value::as_str)?;
     let cmd = classify_check_command(command)?;
-
-    let passed = if is_failure_hook {
-        false
-    } else {
-        !response_indicates_failure(val)
-    };
+    let passed = !is_failure_hook && !response_indicates_failure(val);
 
     Some(EventPayload::Check {
         cmd,
         passed,
         git: None,
     })
-}
-
-fn response_indicates_failure(val: &Value) -> bool {
-    if let Some(resp) = val.get("tool_response") {
-        if resp.get("is_error").and_then(Value::as_bool) == Some(true)
-            || resp.get("interrupted").and_then(Value::as_bool) == Some(true)
-        {
-            return true;
-        }
-        if let Some(code) = resp
-            .get("exit_code")
-            .or_else(|| resp.get("exitCode"))
-            .and_then(Value::as_i64)
-            && code != 0
-        {
-            return true;
-        }
-    }
-    if val.get("is_error").and_then(Value::as_bool) == Some(true) {
-        return true;
-    }
-    false
 }
 
 #[cfg(test)]
@@ -222,7 +181,6 @@ mod tests {
             }
         );
 
-        // Non-check tool call is quietly ignored.
         let edit = r#"{
             "session_id": "cc-1",
             "cwd": "C:/dev/clearhead",

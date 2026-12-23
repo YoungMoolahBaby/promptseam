@@ -1,11 +1,11 @@
 //! Gemini CLI hook payload translator (pure JSON -> Clearhead Protocol v1).
 
-use std::path::PathBuf;
-
 use serde_json::Value;
 
 use crate::{
-    adapters::{TranslatedEvent, classify_check_command},
+    adapters::{
+        TranslatedEvent, classify_check_command, parse_hook_envelope, response_indicates_failure,
+    },
     protocol::{AttentionState, EventPayload},
 };
 
@@ -15,44 +15,20 @@ pub fn translate(
     event_hint: Option<&str>,
     raw_json: &str,
 ) -> Result<Option<TranslatedEvent>, String> {
-    let trimmed = raw_json.trim();
-    if trimmed.is_empty() {
+    let Some(env) = parse_hook_envelope(event_hint, raw_json, "gemini-default")? else {
         return Ok(None);
-    }
-    let val: Value = serde_json::from_str(trimmed).map_err(|e| format!("invalid json: {e}"))?;
+    };
 
-    let hook = val
-        .get("hook_event_name")
-        .and_then(Value::as_str)
-        .or(event_hint)
-        .ok_or_else(|| "missing hook_event_name".to_string())?;
-    let session_id = val
-        .get("session_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("gemini-default")
-        .to_string();
-    let cwd = val
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .ok_or_else(|| "missing cwd".to_string())?;
-    let time = val
-        .get("timestamp")
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
-
-    let payload = match hook {
+    let payload = match env.hook.as_str() {
         "SessionStart" => EventPayload::SessionStart,
         "BeforeAgent" => {
-            let prompt = val
+            let Some(prompt) = env
+                .raw
                 .get("prompt")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let Some(prompt) = prompt else {
+                .filter(|s| !s.is_empty())
+            else {
                 return Ok(None);
             };
             EventPayload::PromptStart {
@@ -62,9 +38,10 @@ pub fn translate(
         }
         "AfterAgent" => EventPayload::PromptEnd { git: None },
         "Notification" => {
-            let reason = val
+            let reason = env
+                .raw
                 .get("message")
-                .or_else(|| val.get("details"))
+                .or_else(|| env.raw.get("details"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -75,7 +52,7 @@ pub fn translate(
             }
         }
         "AfterTool" => {
-            let Some(check) = extract_shell_check(&val) else {
+            let Some(check) = extract_shell_check(&env.raw) else {
                 return Ok(None);
             };
             check
@@ -85,9 +62,9 @@ pub fn translate(
 
     Ok(Some(TranslatedEvent {
         harness: "gemini",
-        session_id,
-        cwd,
-        time,
+        session_id: env.session_id,
+        cwd: env.cwd,
+        time: env.time,
         payload,
     }))
 }
@@ -114,28 +91,6 @@ fn extract_shell_check(val: &Value) -> Option<EventPayload> {
         passed,
         git: None,
     })
-}
-
-fn response_indicates_failure(val: &Value) -> bool {
-    if let Some(resp) = val.get("tool_response") {
-        if resp.get("is_error").and_then(Value::as_bool) == Some(true)
-            || resp.get("error").is_some_and(|e| !e.is_null())
-        {
-            return true;
-        }
-        if let Some(code) = resp
-            .get("exit_code")
-            .or_else(|| resp.get("exitCode"))
-            .and_then(Value::as_i64)
-            && code != 0
-        {
-            return true;
-        }
-    }
-    if val.get("is_error").and_then(Value::as_bool) == Some(true) {
-        return true;
-    }
-    false
 }
 
 #[cfg(test)]
@@ -189,7 +144,6 @@ mod tests {
         let ev = translate(None, after).unwrap().unwrap();
         assert_eq!(ev.payload, EventPayload::PromptEnd { git: None });
 
-        // Non-shell tools ignored cleanly.
         let read_tool = r#"{
             "hook_event_name": "AfterTool",
             "session_id": "gem-1",
