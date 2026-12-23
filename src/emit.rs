@@ -5,11 +5,11 @@
 
 use std::{
     io::{self, Read},
-    path::{Path, PathBuf},
-    process::Command,
+    path::PathBuf,
 };
 
 use crate::{
+    git,
     protocol::{
         self, AttentionState, Event, EventPayload, GitSnapshot, PROTOCOL_VERSION, validate_slot,
     },
@@ -245,7 +245,13 @@ pub fn run_emit(args: &[String]) -> Result<(), String> {
                 Some(p) => p,
                 None => std::env::current_dir().map_err(|e| e.to_string())?,
             };
-            let repo_root = resolve_repo_root(&base).unwrap_or(base);
+            let discovered = git::discover_repo(&base);
+            let repo_root = discovered.as_ref().map(|d| d.root.clone()).unwrap_or(base);
+            let git_dir_hint = req
+                .git_dir
+                .clone()
+                .or_else(|| discovered.map(|d| d.git_dir));
+            let payload = attach_auto_snapshot(req.payload, &repo_root, git_dir_hint.as_deref());
             let event = Event {
                 v: PROTOCOL_VERSION,
                 time: req.time.unwrap_or_else(protocol::now_rfc3339),
@@ -253,9 +259,9 @@ pub fn run_emit(args: &[String]) -> Result<(), String> {
                 session_id: req.session_id,
                 repo: store::normalize_path(&repo_root),
                 slot: req.slot,
-                payload: req.payload,
+                payload,
             };
-            (event, req.git_dir)
+            (event, git_dir_hint)
         }
     };
 
@@ -263,7 +269,7 @@ pub fn run_emit(args: &[String]) -> Result<(), String> {
     let repo_path = PathBuf::from(&event.repo);
     let git_dir = match explicit_git_dir {
         Some(dir) => dir,
-        None => resolve_git_dir(&repo_path).ok_or_else(|| {
+        None => git::resolve_git_dir(&repo_path).ok_or_else(|| {
             format!(
                 "could not locate Git directory for '{}' (pass --git-dir explicitly)",
                 event.repo
@@ -274,33 +280,36 @@ pub fn run_emit(args: &[String]) -> Result<(), String> {
     store::persist_event(&git_dir, &event).map_err(|e| format!("failed storing event: {e}"))
 }
 
-fn resolve_repo_root(dir: &Path) -> Option<PathBuf> {
-    git_rev_parse(dir, "--show-toplevel").map(PathBuf::from)
-}
-
-fn resolve_git_dir(dir: &Path) -> Option<PathBuf> {
-    let raw = git_rev_parse(dir, "--git-dir")?;
-    let p = PathBuf::from(raw);
-    if p.is_absolute() {
-        Some(p)
-    } else {
-        Some(dir.join(p))
+/// Fills in an automatic shadow Git snapshot on state-bearing events when caller omitted `--head`/`--tree`.
+fn attach_auto_snapshot(
+    payload: EventPayload,
+    repo_root: &std::path::Path,
+    git_dir: Option<&std::path::Path>,
+) -> EventPayload {
+    let Some(gd) = git_dir else {
+        return payload;
+    };
+    let take_snap = || {
+        let snap = git::snapshot_working_tree(repo_root, gd);
+        (!snap.is_empty()).then_some(snap)
+    };
+    match payload {
+        EventPayload::PromptStart { prompt, git: None } => EventPayload::PromptStart {
+            prompt,
+            git: take_snap(),
+        },
+        EventPayload::PromptEnd { git: None } => EventPayload::PromptEnd { git: take_snap() },
+        EventPayload::Check {
+            cmd,
+            passed,
+            git: None,
+        } => EventPayload::Check {
+            cmd,
+            passed,
+            git: take_snap(),
+        },
+        other => other,
     }
-}
-
-fn git_rev_parse(dir: &Path, flag: &str) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["rev-parse", flag])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(out.stdout).ok()?;
-    let trimmed = text.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[cfg(test)]
