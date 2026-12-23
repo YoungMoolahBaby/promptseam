@@ -38,6 +38,8 @@ clearhead — calm, honest companion for coding agents
 
 Usage:
   clearhead                                Launch the TUI
+  clearhead setup [claude|gemini|generic]  Print hook setup snippets
+  clearhead ingest <claude|gemini> [event] Ingest native hook JSON from stdin
   clearhead emit --json [--git-dir <dir>]  Read one v1 JSON event from stdin
   clearhead emit <kind> [options]          Emit one structured v1 event
 

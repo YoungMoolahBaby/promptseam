@@ -2,7 +2,7 @@
 
 use std::{process::ExitCode, time::Duration};
 
-use clearhead::{app::App, emit, store, ui};
+use clearhead::{adapters, app::App, emit, store, ui};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 /// Quiet disk-check cadence when idle. Nothing moves unless a file actually changed on disk.
@@ -17,6 +17,24 @@ fn main() -> ExitCode {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(err) => {
                         eprintln!("clearhead emit: {err}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            "ingest" => {
+                return match adapters::run_ingest(&args[1..]) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("clearhead ingest: {err}");
+                        ExitCode::FAILURE
+                    }
+                };
+            }
+            "setup" => {
+                return match adapters::run_setup(&args[1..]) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(err) => {
+                        eprintln!("clearhead setup: {err}");
                         ExitCode::FAILURE
                     }
                 };
