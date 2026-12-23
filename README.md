@@ -13,7 +13,7 @@ A calm, harness-agnostic terminal companion for coding agents. Built to keep cog
 - **Commits + Timestamped Prompts:** Settled commits fold to 1 line; active prompts stay visible with verbatim text and wall-clock timestamps. Uniform `▸`/`▾` dropdowns expand Commits → Prompts/Gaps → Files → Inline Diff.
 - **Between-Prompt Seam Verification:** Zero-impact Git shadow snapshots (`GIT_INDEX_FILE` + `git write-tree`) before and after every prompt prove whether anything changed outside a prompt — without touching `.git/index`, `git status`, or `git stash`.
 - **Fresh vs. Stale Checks:** Observed verification commands (`cargo test`, `pytest`, `npm test`, `go test`, …) are bound to the working-tree SHA: `✓ passed` · `✗ failed` · `~ stale` (edited after run) · `? not checked`.
-- **Multi-Session (up to 4):** One `clearhead` window tracks up to 4 sessions across repos/worktrees via `~/.clearhead/sessions.json`, with `[`/`]` quadrant slot pinning.
+- **Multi-Session (up to 4):** One `clearhead` window tracks up to 4 sessions across repos/worktrees via `~/.clearhead/sessions.json` (`%USERPROFILE%\.clearhead\sessions.json` on Windows; override with `CLEARHEAD_HOME`), with `[`/`]` quadrant slot pinning (or `CLEARHEAD_SLOT=1..4`).
 
 ## Quick Start
 
@@ -40,8 +40,8 @@ clearhead setup generic  # Any other harness via `clearhead emit`
 | :--- | :--- |
 | `1`–`4` | Switch session |
 | `[` / `]` | Pin/move session slot left/right |
-| `↑`/`↓` (`k`/`j`) | Move selection / scroll diff (or switch sessions in Strip mode) |
-| `Enter` / `→` / `←` | Expand / collapse `▸`/`▾` layers (or jump to parent) |
+| `↑`/`↓` (`k`/`j`), `PgUp`/`PgDn` | Move selection / scroll diff (or switch sessions in Strip mode) |
+| `Enter` / `→` (`l`) / `←` (`h`) | Expand / collapse `▸`/`▾` layers (or jump to parent) |
 | `d` | Toggle inline diff |
 | `r` | Manual refresh (also auto-refreshes quietly when events or branch refs change) |
 | `Esc` / `q` / `Ctrl+C` | Close diff / quit |

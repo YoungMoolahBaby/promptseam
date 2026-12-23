@@ -34,7 +34,7 @@ Built-in adapters are pure JSON-in → `Option<TranslatedEvent>`-out translators
    - `parse_hook_envelope(event_hint, raw_json, "<tool>-default")`
    - `classify_check_command(command)`
    - `response_indicates_failure(&val)`
-3. Register the module and dispatch arm in `src/adapters/mod.rs` (`run_ingest` + `run_setup`).
+3. Register the module and dispatch arm in `src/adapters/mod.rs` (`run_ingest` + `run_setup`), and list the harness in `USAGE` (`src/emit.rs`).
 4. Add unit tests with real hook JSON fixtures and run:
    ```bash
    cargo fmt --check

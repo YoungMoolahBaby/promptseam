@@ -8,8 +8,8 @@ Any agent, editor plugin, shell wrapper, or human script can emit events without
 - **Per-worktree event log:** `<git-dir>/clearhead/events.jsonl`
   - Lives inside Git metadata (never dirties `git status`, requires no `.gitignore` entry).
   - Uses `git rev-parse --git-dir`, so each Git worktree gets its own isolated log.
-- **Global session registry:** `~/.clearhead/sessions.json` (override with `CLEARHEAD_HOME`)
-  - Tracks up to 4 active sessions across repos/worktrees and optional `slot` (`1..=4`) pins.
+- **Global session registry:** `~/.clearhead/sessions.json` (`%USERPROFILE%\.clearhead\sessions.json` on Windows; override with `CLEARHEAD_HOME`)
+  - Indexes active sessions across repos/worktrees (`v`, `sessions[{session_id, harness, repo, git_dir, last_seen, slot?}]`). The TUI displays up to 4 (pinned slots `1..=4` first, then most recent `last_seen`).
 
 ## Common Envelope
 
@@ -66,8 +66,10 @@ Recorded when agent attention state changes (`working`, `waiting`, `idle`).
 {"v":1,"time":"2026-12-22T22:03:00-08:00","kind":"attention","harness":"claude","session_id":"s1","repo":"C:/dev/app","state":"waiting","reason":"Approve bash command"}
 ```
 
-## Compatibility & Robustness Rules
+## Compatibility & Validation Rules
 
+- `time` must be valid RFC 3339; `harness`, `session_id`, `repo`, `prompt` (`prompt_start`), and `cmd` (`check`) must be non-empty; `slot` if present must be `1..=4`.
+- `repo` and `git_dir` paths are normalized to forward slashes with no trailing slash.
 - Unknown JSON fields are ignored (forward-compatible).
-- Corrupted or unsupported-version lines are never fatal: readers skip them and surface a count honestly (`N unreadable events`).
-- Hook adapters (`clearhead ingest`) always exit `0` so they never block an agent session.
+- Corrupted or unsupported-version lines are never fatal: readers skip them and surface a count honestly (`N unreadable event line(s) skipped`).
+- Hook adapters (`clearhead ingest`) always print `{}` and exit `0` on valid harness selection so they never block an agent session.
