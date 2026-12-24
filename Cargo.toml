@@ -1,10 +1,16 @@
 [package]
-name = "clearhead"
-version = "0.1.0"
+name = "promptseam"
+version = "1.0.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT OR Apache-2.0"
-description = "A terminal app for keeping a clear head, and knowing what to trust, while working with coding agents"
-publish = false
+description = "A calm terminal companion for coding agents: commits, timestamped prompts, between-prompt Git seams, and check freshness"
+readme = "README.md"
+repository = "https://github.com/YoungMoolahBaby/promptseam"
+homepage = "https://github.com/YoungMoolahBaby/promptseam"
+keywords = ["tui", "git", "terminal", "ratatui", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["CLAUDE.md"]
 
 [dependencies]
 ratatui = "0.30.2"

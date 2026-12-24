@@ -11,14 +11,19 @@ use std::{
 use crate::{
     chain::{self, CheckStatus, PromptTurn, SeamStatus, SessionChain, SessionMeta},
     git::{self, EMPTY_TREE_SHA, FileStat},
+    protocol::{Event, EventPayload},
     store::{self, SessionEntry},
 };
+use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// Maximum number of concurrent sessions displayed in the 2×2 strip / session bar.
 pub const MAX_SESSIONS: usize = 4;
 
 /// Number of recent commits loaded per repo.
 const COMMIT_LIMIT: usize = 12;
+
+/// Window within which two unpinned sessions in the same repo are treated as concurrent.
+const CONCURRENCY_WINDOW: Duration = Duration::minutes(30);
 
 /// Stable identifier for every row in the uniform `▸`/`▾` abstraction tree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -159,10 +164,7 @@ impl App {
             .into_iter()
             .filter(|e| Path::new(&e.git_dir).exists())
             .collect();
-        let mut repo_counts: HashMap<String, usize> = HashMap::new();
-        for entry in &ordered {
-            *repo_counts.entry(entry.repo.clone()).or_insert(0) += 1;
-        }
+        let display_entries = select_display_sessions(&ordered);
 
         let mut loaded: Vec<SessionView> = Vec::new();
         let mut watched: HashMap<PathBuf, Option<SystemTime>> = HashMap::new();
@@ -170,12 +172,10 @@ impl App {
             watched.insert(rp.clone(), file_mtime(rp));
         }
 
-        for entry in ordered.into_iter().take(MAX_SESSIONS) {
+        for entry in display_entries.into_iter().take(MAX_SESSIONS) {
             let repo_path = PathBuf::from(&entry.repo);
             let git_dir = PathBuf::from(&entry.git_dir);
-            let shared_dir = repo_counts.get(&entry.repo).copied().unwrap_or(0) > 1;
-            let view =
-                load_session_view(&repo_path, &git_dir, Some(&entry), shared_dir, &mut watched);
+            let view = load_session_view(&repo_path, &git_dir, Some(&entry), &mut watched);
             loaded.push(view);
         }
 
@@ -184,7 +184,7 @@ impl App {
             let here_repo = store::normalize_path(&here.root);
             let already = loaded.iter().any(|s| s.repo == here_repo);
             if !already && loaded.len() < MAX_SESSIONS {
-                let view = load_session_view(&here.root, &here.git_dir, None, false, &mut watched);
+                let view = load_session_view(&here.root, &here.git_dir, None, &mut watched);
                 loaded.push(view);
             }
         }
@@ -453,6 +453,89 @@ pub fn order_registry_entries(entries: &[SessionEntry]) -> Vec<SessionEntry> {
 
     pinned.extend(unpinned);
     pinned
+}
+
+/// Filters ordered registry entries so old sequential sessions in the same repo don't crowd
+/// the 4 TUI slots, while keeping all pinned sessions and genuinely concurrent peers.
+pub fn select_display_sessions(ordered: &[SessionEntry]) -> Vec<SessionEntry> {
+    let mut newest_by_repo: HashMap<&str, OffsetDateTime> = HashMap::new();
+    for entry in ordered {
+        if let Ok(dt) = OffsetDateTime::parse(&entry.last_seen, &Rfc3339) {
+            newest_by_repo
+                .entry(entry.repo.as_str())
+                .and_modify(|cur| {
+                    if dt > *cur {
+                        *cur = dt;
+                    }
+                })
+                .or_insert(dt);
+        }
+    }
+
+    let mut seen_unpinned_repo: HashSet<&str> = HashSet::new();
+    let mut selected = Vec::with_capacity(ordered.len());
+    for entry in ordered {
+        if entry.slot.is_some() {
+            selected.push(entry.clone());
+            continue;
+        }
+        if seen_unpinned_repo.insert(entry.repo.as_str()) {
+            selected.push(entry.clone());
+            continue;
+        }
+        if let (Some(&newest), Ok(dt)) = (
+            newest_by_repo.get(entry.repo.as_str()),
+            OffsetDateTime::parse(&entry.last_seen, &Rfc3339),
+        ) && (newest - dt) <= CONCURRENCY_WINDOW
+        {
+            selected.push(entry.clone());
+        }
+    }
+    selected
+}
+
+/// Detects whether another session in the same worktree's event log actually overlapped with
+/// or followed `session_id` (or was actively mid-prompt nearby), avoiding false alarms on
+/// sequential sessions from earlier days.
+pub fn detect_shared_dir(events: &[Event], session_id: Option<&str>) -> bool {
+    let Some(sid) = session_id else {
+        return false;
+    };
+    let first_time = events
+        .iter()
+        .filter(|e| e.session_id == sid)
+        .filter_map(|e| OffsetDateTime::parse(&e.time, &Rfc3339).ok())
+        .min();
+    let Some(first_time) = first_time else {
+        return false;
+    };
+
+    let mut peer_in_progress: HashMap<&str, Option<OffsetDateTime>> = HashMap::new();
+    for event in events {
+        if event.session_id == sid {
+            continue;
+        }
+        let Ok(dt) = OffsetDateTime::parse(&event.time, &Rfc3339) else {
+            continue;
+        };
+        if dt >= first_time {
+            return true;
+        }
+        match &event.payload {
+            EventPayload::PromptStart { .. } => {
+                peer_in_progress.insert(event.session_id.as_str(), Some(dt));
+            }
+            EventPayload::PromptEnd { .. } => {
+                peer_in_progress.insert(event.session_id.as_str(), None);
+            }
+            _ => {}
+        }
+    }
+
+    peer_in_progress
+        .values()
+        .flatten()
+        .any(|&start_dt| (first_time - start_dt) <= CONCURRENCY_WINDOW)
 }
 
 /// Builds the uniform `▸`/`▾` abstraction tree for a single `SessionChain`.
@@ -778,7 +861,6 @@ fn load_session_view(
     repo_path: &Path,
     git_dir: &Path,
     entry: Option<&SessionEntry>,
-    shared_dir: bool,
     watched: &mut HashMap<PathBuf, Option<SystemTime>>,
 ) -> SessionView {
     let events_file = store::events_path(git_dir);
@@ -792,6 +874,7 @@ fn load_session_view(
     watched.insert(packed_refs.clone(), file_mtime(&packed_refs));
 
     let loaded = store::load_events(&events_file).unwrap_or_default();
+    let shared_dir = detect_shared_dir(&loaded.events, entry.map(|e| e.session_id.as_str()));
     let commits = git::recent_commits(repo_path, COMMIT_LIMIT);
     let live = git::live_state(repo_path, git_dir);
     let meta = SessionMeta {
@@ -875,7 +958,7 @@ mod tests {
             parent_sha: None,
             time: "2026-12-22T21:35:00-08:00".to_string(),
             tree: "t1".to_string(),
-            subject: "Start clearhead".to_string(),
+            subject: "Start promptseam".to_string(),
             files: vec!["src/main.rs".to_string()],
         }];
         let events = vec![
@@ -884,7 +967,7 @@ mod tests {
                 time: "2026-12-22T21:40:00-08:00".to_string(),
                 harness: "claude".to_string(),
                 session_id: "s1".to_string(),
-                repo: "C:/dev/clearhead".to_string(),
+                repo: "C:/dev/promptseam".to_string(),
                 slot: Some(1),
                 payload: EventPayload::PromptStart {
                     prompt: "Add dropdown tree".to_string(),
@@ -899,7 +982,7 @@ mod tests {
                 time: "2026-12-22T21:41:00-08:00".to_string(),
                 harness: "claude".to_string(),
                 session_id: "s1".to_string(),
-                repo: "C:/dev/clearhead".to_string(),
+                repo: "C:/dev/promptseam".to_string(),
                 slot: Some(1),
                 payload: EventPayload::PromptEnd {
                     git: Some(GitSnapshot {
@@ -937,9 +1020,9 @@ mod tests {
             },
         );
         SessionView {
-            label: "clearhead".to_string(),
-            repo: "C:/dev/clearhead".to_string(),
-            git_dir: "C:/dev/clearhead/.git".to_string(),
+            label: "promptseam".to_string(),
+            repo: "C:/dev/promptseam".to_string(),
+            git_dir: "C:/dev/promptseam/.git".to_string(),
             session_id: Some("s1".to_string()),
             slot: Some(1),
             chain,
@@ -981,11 +1064,11 @@ mod tests {
         s2.slot = Some(2);
 
         let mut app = App::from_sessions(vec![s1, s2]);
-        assert_eq!(app.sessions[0].label, "clearhead");
+        assert_eq!(app.sessions[0].label, "promptseam");
         app.shift_slot(1);
         assert_eq!(app.active_session, 1);
         assert_eq!(app.sessions[0].label, "api");
-        assert_eq!(app.sessions[1].label, "clearhead");
+        assert_eq!(app.sessions[1].label, "promptseam");
         assert_eq!(app.sessions[1].slot, Some(2));
     }
 
@@ -1008,7 +1091,7 @@ mod tests {
     #[test]
     fn resolves_head_ref_file_for_normal_repo_and_worktree() {
         let id = std::process::id();
-        let root = std::env::temp_dir().join(format!("clearhead-refwatch-{id}"));
+        let root = std::env::temp_dir().join(format!("promptseam-refwatch-{id}"));
         let _ = fs::remove_dir_all(&root);
         let common = root.join("main.git");
         let wt = common.join("worktrees").join("feat");
@@ -1026,5 +1109,87 @@ mod tests {
             Some(wt.join("../..").join("refs/heads/feat"))
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detect_shared_dir_ignores_sequential_sessions_and_flags_concurrent_peers() {
+        let mk = |sid: &str, time: &str, payload: EventPayload| Event {
+            v: PROTOCOL_VERSION,
+            time: time.to_string(),
+            harness: "claude".to_string(),
+            session_id: sid.to_string(),
+            repo: "C:/dev/app".to_string(),
+            slot: None,
+            payload,
+        };
+
+        // Sequential sessions (even if an older session from yesterday never closed its turn).
+        let sequential = vec![
+            mk(
+                "s_old",
+                "2026-12-21T10:00:00-08:00",
+                EventPayload::PromptStart {
+                    prompt: "Yesterday".to_string(),
+                    git: None,
+                },
+            ),
+            mk(
+                "s_today",
+                "2026-12-22T10:00:00-08:00",
+                EventPayload::PromptStart {
+                    prompt: "Today".to_string(),
+                    git: None,
+                },
+            ),
+        ];
+        assert!(!detect_shared_dir(&sequential, Some("s_today")));
+        assert!(detect_shared_dir(&sequential, Some("s_old")));
+
+        // Truly concurrent sessions: s1 is mid-prompt when s2 starts 2 minutes later.
+        let concurrent = vec![
+            mk(
+                "s1",
+                "2026-12-22T10:00:00-08:00",
+                EventPayload::PromptStart {
+                    prompt: "Agent 1".to_string(),
+                    git: None,
+                },
+            ),
+            mk(
+                "s2",
+                "2026-12-22T10:02:00-08:00",
+                EventPayload::PromptStart {
+                    prompt: "Agent 2".to_string(),
+                    git: None,
+                },
+            ),
+        ];
+        assert!(detect_shared_dir(&concurrent, Some("s1")));
+        assert!(detect_shared_dir(&concurrent, Some("s2")));
+    }
+
+    #[test]
+    fn select_display_sessions_deduplicates_old_same_repo_sessions_but_keeps_concurrent_and_pinned()
+    {
+        let entry = |sid: &str, repo: &str, last_seen: &str, slot: Option<u8>| SessionEntry {
+            session_id: sid.to_string(),
+            harness: "claude".to_string(),
+            repo: repo.to_string(),
+            git_dir: format!("{repo}/.git"),
+            last_seen: last_seen.to_string(),
+            slot,
+        };
+
+        let ordered = order_registry_entries(&[
+            entry("a_pinned", "C:/dev/a", "2026-12-20T10:00:00-08:00", Some(1)),
+            entry("a_old", "C:/dev/a", "2026-12-21T10:00:00-08:00", None),
+            entry("a_now", "C:/dev/a", "2026-12-22T10:10:00-08:00", None),
+            entry("a_peer", "C:/dev/a", "2026-12-22T10:05:00-08:00", None),
+            entry("b_now", "C:/dev/b", "2026-12-22T09:00:00-08:00", None),
+        ]);
+
+        let selected = select_display_sessions(&ordered);
+        let ids: Vec<&str> = selected.iter().map(|e| e.session_id.as_str()).collect();
+        assert_eq!(ids, vec!["a_pinned", "a_now", "a_peer", "b_now"]);
     }
 }

@@ -1,24 +1,24 @@
 # Adding a Coding Harness Adapter
 
-`clearhead` keeps its core and TUI 100% vendor-agnostic. Any tool can integrate in two ways:
+`promptseam` keeps its core and TUI 100% vendor-agnostic. Any tool can integrate in two ways:
 
-## Option 1: Zero-Code Integration (`clearhead emit`)
+## Option 1: Zero-Code Integration (`promptseam emit`)
 
-Call `clearhead emit` from any hook, plugin (e.g. OpenCode TypeScript plugin, Cursor `.cursor/hooks.json`, shell wrapper), or script. `clearhead` automatically stamps local wall-clock `time`, resolves the Git worktree, captures shadow working-tree snapshots, and updates `~/.clearhead/sessions.json`.
+Call `promptseam emit` from any hook, plugin (e.g. OpenCode TypeScript plugin, Cursor `.cursor/hooks.json`, shell wrapper), or script. `promptseam` automatically stamps local wall-clock `time`, resolves the Git worktree, captures shadow working-tree snapshots, and updates `~/.promptseam/sessions.json`.
 
 ```bash
-clearhead emit session-start --harness opencode --session "$SESSION_ID"
-clearhead emit prompt-start  --harness opencode --session "$SESSION_ID" --prompt "$PROMPT"
-clearhead emit check         --harness opencode --session "$SESSION_ID" --cmd "cargo test" --exit 0
-clearhead emit prompt-end    --harness opencode --session "$SESSION_ID"
-clearhead emit attention     --harness opencode --session "$SESSION_ID" --state waiting --reason "Approve edit"
+promptseam emit session-start --harness opencode --session "$SESSION_ID"
+promptseam emit prompt-start  --harness opencode --session "$SESSION_ID" --prompt "$PROMPT"
+promptseam emit check         --harness opencode --session "$SESSION_ID" --cmd "cargo test" --exit 0
+promptseam emit prompt-end    --harness opencode --session "$SESSION_ID"
+promptseam emit attention     --harness opencode --session "$SESSION_ID" --state waiting --reason "Approve edit"
 ```
 
-Or pipe a raw v1 JSONL event (see [PROTOCOL.md](../PROTOCOL.md)) into `clearhead emit --json`.
+Or pipe a raw v1 JSONL event (see [PROTOCOL.md](../PROTOCOL.md)) into `promptseam emit --json`.
 
-Set `CLEARHEAD_SLOT=1..4` in a pane's environment to auto-pin that session to a quadrant.
+Set `PROMPTSEAM_SLOT=1..4` in a pane's environment to auto-pin that session to a quadrant.
 
-## Option 2: Built-In `clearhead ingest <harness>` Adapter (~40 lines)
+## Option 2: Built-In `promptseam ingest <harness>` Adapter (~40 lines)
 
 Built-in adapters are pure JSON-in → `Option<TranslatedEvent>`-out translators with zero I/O. See [src/adapters/claude.rs](../src/adapters/claude.rs) and [src/adapters/gemini.rs](../src/adapters/gemini.rs) as templates.
 
@@ -43,6 +43,6 @@ Built-in adapters are pure JSON-in → `Option<TranslatedEvent>`-out translators
    ```
 
 ### Adapter Invariants
-- **Fail-open:** `clearhead ingest` must always print `{}` and exit `0` on valid harness selection so a malformed payload or non-Git directory never blocks the user's agent.
+- **Fail-open:** `promptseam ingest` must always print `{}` and exit `0` on valid harness selection so a malformed payload or non-Git directory never blocks the user's agent.
 - **No direct Git I/O in `translate()`:** Return `git: None` on `PromptStart`, `PromptEnd`, and `Check`; `persist_translated` attaches the zero-impact shadow snapshot automatically.
 - **Return `Ok(None)` for noisy/irrelevant hooks** (such as read-only file lookups).

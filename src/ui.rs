@@ -26,7 +26,7 @@ pub struct Theme {
 impl Theme {
     pub fn from_env() -> Self {
         Self {
-            color: std::env::var_os("NO_COLOR").is_none(),
+            color: std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty()),
         }
     }
 
@@ -92,7 +92,7 @@ impl Theme {
     }
 }
 
-/// Height threshold at or below which `clearhead` switches to compact Strip mode.
+/// Height threshold at or below which `promptseam` switches to compact Strip mode.
 pub const STRIP_MAX_HEIGHT: u16 = 8;
 
 /// Top-level draw entry point (uses `NO_COLOR` env automatically).
@@ -135,7 +135,7 @@ fn draw_empty_state(frame: &mut Frame, area: Rect, theme: Theme) {
     .areas(area);
 
     frame.render_widget(
-        Line::from(Span::styled(" clearhead", theme.accent())),
+        Line::from(Span::styled(" promptseam", theme.accent())),
         title,
     );
 
@@ -145,7 +145,7 @@ fn draw_empty_state(frame: &mut Frame, area: Rect, theme: Theme) {
             theme.muted(),
         )),
         Line::from(""),
-        Line::from("Run clearhead inside a Git repo, or emit events with `clearhead emit`."),
+        Line::from("Run promptseam inside a Git repo, or emit events with `promptseam emit`."),
     ];
     let panel = Paragraph::new(msg).wrap(Wrap { trim: true }).block(
         Block::bordered()
@@ -320,7 +320,7 @@ fn draw_full(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, app: &App, theme: Theme) {
-    let mut spans = vec![Span::styled(" clearhead", theme.accent())];
+    let mut spans = vec![Span::styled(" promptseam", theme.accent())];
     if app.sessions.len() > 1 {
         spans.push(Span::styled(" │ ", theme.muted()));
         for (i, s) in app.sessions.iter().enumerate() {
@@ -999,7 +999,7 @@ mod tests {
                 time: "2026-12-22T21:38:00-08:00".to_string(),
                 harness: "claude".to_string(),
                 session_id: "s1".to_string(),
-                repo: "C:/dev/clearhead".to_string(),
+                repo: "C:/dev/promptseam".to_string(),
                 slot: Some(1),
                 payload: EventPayload::PromptStart {
                     prompt: "Add dropdown layers".to_string(),
@@ -1014,7 +1014,7 @@ mod tests {
                 time: "2026-12-22T21:39:00-08:00".to_string(),
                 harness: "claude".to_string(),
                 session_id: "s1".to_string(),
-                repo: "C:/dev/clearhead".to_string(),
+                repo: "C:/dev/promptseam".to_string(),
                 slot: Some(1),
                 payload: EventPayload::PromptEnd {
                     git: Some(GitSnapshot {
@@ -1052,9 +1052,9 @@ mod tests {
             },
         );
         App::from_sessions(vec![SessionView {
-            label: "clearhead".to_string(),
-            repo: "C:/dev/clearhead".to_string(),
-            git_dir: "C:/dev/clearhead/.git".to_string(),
+            label: "promptseam".to_string(),
+            repo: "C:/dev/promptseam".to_string(),
+            git_dir: "C:/dev/promptseam/.git".to_string(),
             session_id: Some("s1".to_string()),
             slot: Some(1),
             chain,
@@ -1065,7 +1065,7 @@ mod tests {
     fn wide_full_mode_shows_chain_needs_trust_and_timestamps() {
         let app = rich_app();
         let screen = render(&app, 110, 20, Theme { color: true });
-        assert!(screen.contains("clearhead"));
+        assert!(screen.contains("promptseam"));
         assert!(screen.contains("safe 0f142ae 21:35"));
         assert!(screen.contains("Start calm UI"));
         assert!(screen.contains("21:38"));
@@ -1080,7 +1080,7 @@ mod tests {
         let app = rich_app();
         let screen = render(&app, 100, 5, Theme::mono());
         assert!(screen.contains("[1]"));
-        assert!(screen.contains("clearhead/main"));
+        assert!(screen.contains("promptseam/main"));
         assert!(screen.contains("safe 0f142ae 21:35"));
         assert!(screen.contains("seams ✓"));
         assert!(screen.contains("checks ?"));

@@ -233,7 +233,12 @@ where
     let turns = build_turns(&replay.turns, live, meta.shared_dir, &diff_fn);
     let (commit_links, settled_files, active_prompts, mut active_raw_checks) =
         partition_into_commits(&chrono_commits, &commit_index, turns, live.head.as_deref());
-    active_raw_checks.extend(replay.loose_checks);
+    active_raw_checks.extend(
+        replay
+            .loose_checks
+            .into_iter()
+            .filter(|c| c.head.is_none() || c.head.as_deref() == live.head.as_deref()),
+    );
 
     let uncommitted_files = match live.tree.as_deref() {
         Some(live_tree) => {
@@ -453,14 +458,16 @@ fn partition_into_commits(
     let mut active_raw_checks: Vec<RawCheck> = Vec::new();
 
     for (turn, rchecks) in turns {
-        if let Some(target_idx) =
-            attribute_to_commit(&turn, live_head, chrono_commits, commit_index)
-        {
-            commit_prompts[target_idx].push(turn);
-            commit_raw_checks[target_idx].extend(rchecks);
-        } else {
-            active_prompts.push(turn);
-            active_raw_checks.extend(rchecks);
+        match classify_turn(&turn, live_head, chrono_commits, commit_index) {
+            TurnBucket::Commit(target_idx) => {
+                commit_prompts[target_idx].push(turn);
+                commit_raw_checks[target_idx].extend(rchecks);
+            }
+            TurnBucket::Active => {
+                active_prompts.push(turn);
+                active_raw_checks.extend(rchecks);
+            }
+            TurnBucket::OffWindow => {}
         }
     }
 
@@ -517,15 +524,22 @@ fn find_overlaps(
         .collect()
 }
 
-/// Decides whether a turn's work landed in an existing settled commit or remains active.
-fn attribute_to_commit(
+enum TurnBucket {
+    Commit(usize),
+    Active,
+    OffWindow,
+}
+
+/// Decides whether a turn's work landed in a loaded commit, remains active on `live_head`,
+/// or belongs to historical/amended/other-branch commits outside the visible window.
+fn classify_turn(
     turn: &PromptTurn,
     live_head: Option<&str>,
     chrono_commits: &[&CommitInfo],
     commit_index: &HashMap<&str, usize>,
-) -> Option<usize> {
+) -> TurnBucket {
     if turn.in_progress {
-        return None;
+        return TurnBucket::Active;
     }
     let before = turn.git_before.as_ref().and_then(|g| g.head.as_deref());
     let after = turn.git_after.as_ref().and_then(|g| g.head.as_deref());
@@ -533,28 +547,41 @@ fn attribute_to_commit(
     // Case 1: Commit was created during the turn itself (HEAD advanced from before -> after).
     if let Some(a) = after
         && before != Some(a)
-        && let Some(&idx) = commit_index.get(a)
     {
-        return Some(idx);
+        if let Some(&idx) = commit_index.get(a) {
+            return TurnBucket::Commit(idx);
+        }
+        if Some(a) != live_head {
+            return TurnBucket::OffWindow;
+        }
     }
 
     // Case 2: Turn ran on an unborn branch (no HEAD yet), and the initial commit later landed.
-    if before.is_none()
-        && after.is_none()
-        && let Some(first) = chrono_commits.first()
-        && turn.git_after.as_ref().and_then(|g| g.tree.as_deref()) == Some(first.tree.as_str())
-    {
-        return Some(0);
+    if before.is_none() && after.is_none() {
+        if let Some(first) = chrono_commits.first()
+            && turn.git_after.as_ref().and_then(|g| g.tree.as_deref()) == Some(first.tree.as_str())
+        {
+            return TurnBucket::Commit(0);
+        }
+        return TurnBucket::Active;
     }
 
-    // Case 3: Turn finished on an older HEAD; the very next commit in the chain superseded it.
-    let anchor = after.or(before)?;
+    // Case 3: Turn finished on an older HEAD; either the next commit superseded it or it's off-window.
+    let Some(anchor) = after.or(before) else {
+        return TurnBucket::Active;
+    };
     if Some(anchor) == live_head {
-        return None;
+        return TurnBucket::Active;
     }
-    let anchor_idx = *commit_index.get(anchor)?;
+    let Some(&anchor_idx) = commit_index.get(anchor) else {
+        return TurnBucket::OffWindow;
+    };
     let next_idx = anchor_idx + 1;
-    (next_idx < chrono_commits.len()).then_some(next_idx)
+    if next_idx < chrono_commits.len() {
+        TurnBucket::Commit(next_idx)
+    } else {
+        TurnBucket::Active
+    }
 }
 
 fn compute_seam<F>(
@@ -655,17 +682,22 @@ pub fn summarize_checks(checks: &[CheckRecord]) -> CheckStatus {
     for check in checks {
         latest_by_cmd.insert(check.cmd.as_str(), &check.status);
     }
-    let mut saw_stale = None;
+    let mut saw_stale: Option<bool> = None;
+    let mut saw_not_checked = false;
     for status in latest_by_cmd.values() {
         match status {
             CheckStatus::Failed => return CheckStatus::Failed,
-            CheckStatus::Stale { passed } => saw_stale = Some(*passed),
-            CheckStatus::NotChecked => return CheckStatus::NotChecked,
+            CheckStatus::Stale { passed } => {
+                saw_stale = Some(saw_stale.unwrap_or(true) && *passed);
+            }
+            CheckStatus::NotChecked => saw_not_checked = true,
             CheckStatus::Passed => {}
         }
     }
     if let Some(passed) = saw_stale {
         CheckStatus::Stale { passed }
+    } else if saw_not_checked {
+        CheckStatus::NotChecked
     } else {
         CheckStatus::Passed
     }
@@ -742,7 +774,7 @@ mod tests {
             time: time.to_string(),
             harness: "claude".to_string(),
             session_id: "s1".to_string(),
-            repo: "C:/dev/clearhead".to_string(),
+            repo: "C:/dev/promptseam".to_string(),
             slot: None,
             payload,
         }
@@ -1174,5 +1206,114 @@ mod tests {
         // Sealed commit c2 stays NotChecked (no test ran before commit); Active gets Passed!
         assert_eq!(chain.commits[1].check_summary, CheckStatus::NotChecked);
         assert_eq!(chain.active.check_summary, CheckStatus::Passed);
+    }
+
+    #[test]
+    fn off_window_and_other_branch_turns_do_not_leak_into_active() {
+        // Only c20 is in the loaded window; c01 (older) and c_other (amended/other branch) are not.
+        let commits_newest_first = vec![commit(
+            "c200000",
+            Some("c190000"),
+            "t20",
+            "Latest",
+            &["a.rs"],
+        )];
+        let events = vec![
+            // Historical turn from 20 commits ago (HEAD advanced c00 -> c01, outside window).
+            ev(
+                "2026-12-22T10:00:00-08:00",
+                EventPayload::PromptStart {
+                    prompt: "Old off-window prompt".to_string(),
+                    git: snap("c000000", "t00"),
+                },
+            ),
+            ev(
+                "2026-12-22T10:01:00-08:00",
+                EventPayload::Check {
+                    cmd: "cargo test".to_string(),
+                    passed: true,
+                    git: snap("c010000", "t01"),
+                },
+            ),
+            ev(
+                "2026-12-22T10:02:00-08:00",
+                EventPayload::PromptEnd {
+                    git: snap("c010000", "t01"),
+                },
+            ),
+            // Turn on an amended/other-branch HEAD that is not live_head and not in commit_index.
+            ev(
+                "2026-12-22T11:00:00-08:00",
+                EventPayload::PromptStart {
+                    prompt: "Other branch prompt".to_string(),
+                    git: snap("c_other", "t_other1"),
+                },
+            ),
+            ev(
+                "2026-12-22T11:01:00-08:00",
+                EventPayload::PromptEnd {
+                    git: snap("c_other", "t_other2"),
+                },
+            ),
+            // Loose check on an old HEAD must also not poison active checks.
+            ev(
+                "2026-12-22T11:05:00-08:00",
+                EventPayload::Check {
+                    cmd: "cargo clippy".to_string(),
+                    passed: false,
+                    git: snap("c_old", "t_old"),
+                },
+            ),
+        ];
+        let live = LiveRepoState {
+            branch: Some("main".to_string()),
+            head: Some("c200000".to_string()),
+            tree: Some("t20".to_string()),
+        };
+
+        let chain = build_chain(
+            &commits_newest_first,
+            &events,
+            &live,
+            &SessionMeta::default(),
+            |_, _| Vec::new(),
+        );
+        assert!(chain.active.prompts.is_empty());
+        assert!(chain.active.checks.is_empty());
+        assert_eq!(chain.active.check_summary, CheckStatus::NotChecked);
+    }
+
+    #[test]
+    fn summarize_checks_preserves_worst_status_independent_of_command_order() {
+        let stale_fail_then_pass = vec![
+            CheckRecord {
+                time: "2026-12-22T21:00:00-08:00".to_string(),
+                cmd: "a_lint".to_string(),
+                status: CheckStatus::Stale { passed: false },
+            },
+            CheckRecord {
+                time: "2026-12-22T21:01:00-08:00".to_string(),
+                cmd: "z_test".to_string(),
+                status: CheckStatus::Stale { passed: true },
+            },
+        ];
+        assert_eq!(
+            summarize_checks(&stale_fail_then_pass),
+            CheckStatus::Stale { passed: false }
+        );
+
+        let unchecked_and_failed = vec![
+            CheckRecord {
+                time: "2026-12-22T21:00:00-08:00".to_string(),
+                cmd: "a_check".to_string(),
+                status: CheckStatus::NotChecked,
+            },
+            CheckRecord {
+                time: "2026-12-22T21:01:00-08:00".to_string(),
+                cmd: "z_test".to_string(),
+                status: CheckStatus::Failed,
+            },
+        ];
+        assert_eq!(summarize_checks(&unchecked_and_failed), CheckStatus::Failed);
     }
 }

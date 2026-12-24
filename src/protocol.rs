@@ -1,4 +1,4 @@
-//! Open Clearhead Event Protocol (v1).
+//! Open Promptseam Event Protocol (v1).
 //!
 //! Harness-agnostic JSONL events shared by all adapters and the calm TUI.
 
@@ -69,7 +69,7 @@ pub enum EventPayload {
     },
 }
 
-/// One JSONL record in `<git-dir>/clearhead/events.jsonl`.
+/// One JSONL record in `<git-dir>/promptseam/events.jsonl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub v: u32,
@@ -199,7 +199,7 @@ mod tests {
             time: "2026-12-22T22:10:05-08:00".to_string(),
             harness: "claude".to_string(),
             session_id: "s1".to_string(),
-            repo: "C:/dev/clearhead".to_string(),
+            repo: "C:/dev/promptseam".to_string(),
             slot: Some(1),
             payload,
         }

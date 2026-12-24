@@ -1,14 +1,14 @@
-# Clearhead Event Protocol (v1)
+# Promptseam Event Protocol (v1)
 
 Harness-agnostic, append-only JSONL protocol for coding-agent supervision.
 Any agent, editor plugin, shell wrapper, or human script can emit events without vendor lock-in.
 
 ## Storage
 
-- **Per-worktree event log:** `<git-dir>/clearhead/events.jsonl`
+- **Per-worktree event log:** `<git-dir>/promptseam/events.jsonl`
   - Lives inside Git metadata (never dirties `git status`, requires no `.gitignore` entry).
   - Uses `git rev-parse --git-dir`, so each Git worktree gets its own isolated log.
-- **Global session registry:** `~/.clearhead/sessions.json` (`%USERPROFILE%\.clearhead\sessions.json` on Windows; override with `CLEARHEAD_HOME`)
+- **Global session registry:** `~/.promptseam/sessions.json` (`%USERPROFILE%\.promptseam\sessions.json` on Windows; override with `PROMPTSEAM_HOME`)
   - Indexes active sessions across repos/worktrees (`v`, `sessions[{session_id, harness, repo, git_dir, last_seen, slot?}]`). The TUI displays up to 4 (pinned slots `1..=4` first, then most recent `last_seen`).
 
 ## Common Envelope
@@ -72,4 +72,4 @@ Recorded when agent attention state changes (`working`, `waiting`, `idle`).
 - `repo` and `git_dir` paths are normalized to forward slashes with no trailing slash.
 - Unknown JSON fields are ignored (forward-compatible).
 - Corrupted or unsupported-version lines are never fatal: readers skip them and surface a count honestly (`N unreadable event line(s) skipped`).
-- Hook adapters (`clearhead ingest`) always print `{}` and exit `0` on valid harness selection so they never block an agent session.
+- Hook adapters (`promptseam ingest`) always print `{}` and exit `0` on valid harness selection so they never block an agent session.

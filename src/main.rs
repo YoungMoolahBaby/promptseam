@@ -1,8 +1,8 @@
-//! clearhead: a calm screen to keep beside your coding agents.
+//! promptseam: a calm screen to keep beside your coding agents.
 
 use std::{process::ExitCode, time::Duration};
 
-use clearhead::{adapters, app::App, emit, store, ui};
+use promptseam::{adapters, app::App, emit, store, ui};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 /// Quiet disk-check cadence when idle. Nothing moves unless a file actually changed on disk.
@@ -16,7 +16,7 @@ fn main() -> ExitCode {
                 return match emit::run_emit(&args[1..]) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(err) => {
-                        eprintln!("clearhead emit: {err}");
+                        eprintln!("promptseam emit: {err}");
                         ExitCode::FAILURE
                     }
                 };
@@ -25,7 +25,7 @@ fn main() -> ExitCode {
                 return match adapters::run_ingest(&args[1..]) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(err) => {
-                        eprintln!("clearhead ingest: {err}");
+                        eprintln!("promptseam ingest: {err}");
                         ExitCode::FAILURE
                     }
                 };
@@ -34,7 +34,7 @@ fn main() -> ExitCode {
                 return match adapters::run_setup(&args[1..]) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(err) => {
-                        eprintln!("clearhead setup: {err}");
+                        eprintln!("promptseam setup: {err}");
                         ExitCode::FAILURE
                     }
                 };
@@ -43,8 +43,12 @@ fn main() -> ExitCode {
                 print!("{}", emit::USAGE);
                 return ExitCode::SUCCESS;
             }
+            "-V" | "--version" | "version" => {
+                println!("promptseam {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
             other => {
-                eprintln!("clearhead: unknown command '{other}'\n\n{}", emit::USAGE);
+                eprintln!("promptseam: unknown command '{other}'\n\n{}", emit::USAGE);
                 return ExitCode::FAILURE;
             }
         }
@@ -53,7 +57,7 @@ fn main() -> ExitCode {
     match run_tui() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("clearhead: {err}");
+            eprintln!("promptseam: {err}");
             ExitCode::FAILURE
         }
     }
@@ -133,7 +137,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clearhead::app::DiffView;
+    use promptseam::app::DiffView;
 
     #[test]
     fn quits_on_right_keys_and_esc_closes_diff_before_quitting() {

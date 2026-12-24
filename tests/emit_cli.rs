@@ -1,4 +1,4 @@
-//! End-to-end subprocess tests for `clearhead emit`.
+//! End-to-end subprocess tests for `promptseam emit`.
 
 use std::{
     fs,
@@ -8,7 +8,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use clearhead::{
+use promptseam::{
     protocol::{AttentionState, EventPayload},
     store,
 };
@@ -18,7 +18,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 fn temp_dir(name: &str) -> PathBuf {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "clearhead-cli-test-{}-{}-{}",
+        "promptseam-cli-test-{}-{}-{}",
         name,
         std::process::id(),
         id
@@ -29,7 +29,7 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_clearhead")
+    env!("CARGO_BIN_EXE_promptseam")
 }
 
 #[test]
@@ -43,8 +43,8 @@ fn emit_records_all_five_event_kinds_and_updates_registry() {
     let run = |args: &[&str]| {
         let out = Command::new(bin())
             .args(args)
-            .env("CLEARHEAD_HOME", &home)
-            .env_remove("CLEARHEAD_SLOT")
+            .env("PROMPTSEAM_HOME", &home)
+            .env_remove("PROMPTSEAM_SLOT")
             .output()
             .unwrap();
         assert!(
@@ -192,7 +192,7 @@ fn emit_json_stdin_and_rejects_invalid_args() {
     let mut child = Command::new(bin())
         .args(["emit", "--json", "--git-dir"])
         .arg(&git_dir)
-        .env("CLEARHEAD_HOME", &home)
+        .env("PROMPTSEAM_HOME", &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -228,10 +228,35 @@ fn emit_json_stdin_and_rejects_invalid_args() {
             "--slot",
             "9",
         ])
-        .env("CLEARHEAD_HOME", &home)
+        .env("PROMPTSEAM_HOME", &home)
         .output()
         .unwrap();
     assert!(!bad.status.success());
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_version_and_subcommand_help_succeed() {
+    for flag in ["--version", "-V", "version"] {
+        let out = Command::new(bin()).arg(flag).output().unwrap();
+        assert!(out.status.success(), "{flag} failed");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(env!("CARGO_PKG_VERSION")),
+            "expected version in '{stdout}'"
+        );
+    }
+
+    for args in [
+        &["--help"][..],
+        &["emit", "--help"][..],
+        &["ingest", "--help"][..],
+        &["setup", "--help"][..],
+    ] {
+        let out = Command::new(bin()).args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?} failed");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Usage:"), "expected usage in '{stdout}'");
+    }
 }

@@ -260,7 +260,7 @@ impl Drop for TempFileGuard {
 }
 
 fn write_shadow_tree(repo: &Path, git_dir: &Path, has_head: bool) -> Option<String> {
-    let scratch_dir = git_dir.join("clearhead");
+    let scratch_dir = git_dir.join("promptseam");
     fs::create_dir_all(&scratch_dir).ok()?;
     let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = scratch_dir.join(format!("tmp-index-{}-{seq}", std::process::id()));
@@ -325,7 +325,7 @@ mod tests {
     fn temp_repo(name: &str) -> PathBuf {
         let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "clearhead-git-test-{}-{}-{}",
+            "promptseam-git-test-{}-{}-{}",
             name,
             std::process::id(),
             id
@@ -442,7 +442,7 @@ mod tests {
         assert!(crate::protocol::short_clock(&commits[0].time).is_some());
 
         // No temporary index files left behind.
-        let leftover: Vec<_> = fs::read_dir(paths.git_dir.join("clearhead"))
+        let leftover: Vec<_> = fs::read_dir(paths.git_dir.join("promptseam"))
             .unwrap()
             .filter_map(Result::ok)
             .filter(|e| e.file_name().to_string_lossy().starts_with("tmp-index-"))

@@ -1,4 +1,4 @@
-//! Gemini CLI hook payload translator (pure JSON -> Clearhead Protocol v1).
+//! Gemini CLI hook payload translator (pure JSON -> Promptseam Protocol v1).
 
 use serde_json::Value;
 
@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// Translates one Gemini CLI hook stdin JSON object into a `TranslatedEvent`.
-/// Returns `Ok(None)` for hook events that clearhead intentionally ignores.
+/// Returns `Ok(None)` for hook events that promptseam intentionally ignores.
 pub fn translate(
     event_hint: Option<&str>,
     raw_json: &str,
@@ -102,7 +102,7 @@ mod tests {
         let before = r#"{
             "hook_event_name": "BeforeAgent",
             "session_id": "gem-1",
-            "cwd": "C:/dev/clearhead",
+            "cwd": "C:/dev/promptseam",
             "timestamp": "2026-12-22T22:40:00-08:00",
             "prompt": "Verify seam diff"
         }"#;
@@ -121,7 +121,7 @@ mod tests {
         let tool_fail = r#"{
             "hook_event_name": "AfterTool",
             "session_id": "gem-1",
-            "cwd": "C:/dev/clearhead",
+            "cwd": "C:/dev/promptseam",
             "tool_name": "run_shell_command",
             "tool_input": { "command": "pytest -q" },
             "tool_response": { "exitCode": 1 }
@@ -139,7 +139,7 @@ mod tests {
         let after = r#"{
             "hook_event_name": "AfterAgent",
             "session_id": "gem-1",
-            "cwd": "C:/dev/clearhead"
+            "cwd": "C:/dev/promptseam"
         }"#;
         let ev = translate(None, after).unwrap().unwrap();
         assert_eq!(ev.payload, EventPayload::PromptEnd { git: None });
@@ -147,7 +147,7 @@ mod tests {
         let read_tool = r#"{
             "hook_event_name": "AfterTool",
             "session_id": "gem-1",
-            "cwd": "C:/dev/clearhead",
+            "cwd": "C:/dev/promptseam",
             "tool_name": "read_file",
             "tool_input": { "path": "Cargo.toml" }
         }"#;

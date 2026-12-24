@@ -116,14 +116,18 @@ fn json_value_is_truthy_error(v: &Value) -> bool {
     }
 }
 
-/// Runs `clearhead ingest <harness> [hook_event]`.
+/// Runs `promptseam ingest <harness> [hook_event]`.
 ///
 /// Fail-open contract: always prints `{}` and exits `0` on valid harness selection so a
 /// broken hook payload or non-Git directory never blocks the user's coding agent.
 pub fn run_ingest(args: &[String]) -> Result<(), String> {
     let Some(harness) = args.first().map(String::as_str) else {
-        return Err("usage: clearhead ingest <claude|gemini> [event_name]".to_string());
+        return Err("usage: promptseam ingest <claude|gemini> [event_name]".to_string());
     };
+    if matches!(harness, "-h" | "--help") {
+        print!("{}", emit::USAGE);
+        return Ok(());
+    }
     let event_hint = args.get(1).map(String::as_str);
 
     let mut raw = String::new();
@@ -134,7 +138,7 @@ pub fn run_ingest(args: &[String]) -> Result<(), String> {
         "gemini" => gemini::translate(event_hint, &raw),
         other => {
             return Err(format!(
-                "unknown harness '{other}' (supported: claude, gemini; or use `clearhead emit`)"
+                "unknown harness '{other}' (supported: claude, gemini; or use `promptseam emit`)"
             ));
         }
     };
@@ -346,6 +350,10 @@ fn truncate_cmd(cmd: &str, max_chars: usize) -> String {
 pub fn run_setup(args: &[String]) -> Result<(), String> {
     let target = args.first().map(String::as_str).unwrap_or("all");
     match target {
+        "-h" | "--help" => {
+            print!("{}", emit::USAGE);
+            Ok(())
+        }
         "claude" => {
             print!("{SETUP_NOTE}{CLAUDE_SETUP}");
             Ok(())
@@ -369,18 +377,18 @@ pub fn run_setup(args: &[String]) -> Result<(), String> {
 }
 
 const SETUP_NOTE: &str =
-    "# Ensure `clearhead` is on PATH (or replace `clearhead` below with its full path).\n\n";
+    "# Ensure `promptseam` is on PATH (or replace `promptseam` below with its full path).\n\n";
 
 const CLAUDE_SETUP: &str = r#"# Claude Code — add to .claude/settings.json (or ~/.claude/settings.json)
 {
   "hooks": {
-    "SessionStart":      [{ "hooks": [{ "type": "command", "command": "clearhead ingest claude SessionStart" }] }],
-    "UserPromptSubmit":  [{ "hooks": [{ "type": "command", "command": "clearhead ingest claude UserPromptSubmit" }] }],
-    "PostToolUse":       [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "clearhead ingest claude PostToolUse" }] }],
-    "PostToolUseFailure":[{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "clearhead ingest claude PostToolUseFailure" }] }],
-    "Stop":              [{ "hooks": [{ "type": "command", "command": "clearhead ingest claude Stop" }] }],
-    "Notification":      [{ "hooks": [{ "type": "command", "command": "clearhead ingest claude Notification" }] }],
-    "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "clearhead ingest claude PermissionRequest" }] }]
+    "SessionStart":      [{ "hooks": [{ "type": "command", "command": "promptseam ingest claude SessionStart" }] }],
+    "UserPromptSubmit":  [{ "hooks": [{ "type": "command", "command": "promptseam ingest claude UserPromptSubmit" }] }],
+    "PostToolUse":       [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "promptseam ingest claude PostToolUse" }] }],
+    "PostToolUseFailure":[{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "promptseam ingest claude PostToolUseFailure" }] }],
+    "Stop":              [{ "hooks": [{ "type": "command", "command": "promptseam ingest claude Stop" }] }],
+    "Notification":      [{ "hooks": [{ "type": "command", "command": "promptseam ingest claude Notification" }] }],
+    "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "promptseam ingest claude PermissionRequest" }] }]
   }
 }
 "#;
@@ -388,21 +396,21 @@ const CLAUDE_SETUP: &str = r#"# Claude Code — add to .claude/settings.json (or
 const GEMINI_SETUP: &str = r#"# Gemini CLI — add to .gemini/settings.json (or ~/.gemini/settings.json)
 {
   "hooks": {
-    "SessionStart": [{ "hooks": [{ "name": "clearhead", "type": "command", "command": "clearhead ingest gemini SessionStart" }] }],
-    "BeforeAgent":  [{ "hooks": [{ "name": "clearhead", "type": "command", "command": "clearhead ingest gemini BeforeAgent" }] }],
-    "AfterTool":    [{ "matcher": "run_shell_command|shell|bash", "hooks": [{ "name": "clearhead", "type": "command", "command": "clearhead ingest gemini AfterTool" }] }],
-    "AfterAgent":   [{ "hooks": [{ "name": "clearhead", "type": "command", "command": "clearhead ingest gemini AfterAgent" }] }],
-    "Notification": [{ "hooks": [{ "name": "clearhead", "type": "command", "command": "clearhead ingest gemini Notification" }] }]
+    "SessionStart": [{ "hooks": [{ "name": "promptseam", "type": "command", "command": "promptseam ingest gemini SessionStart" }] }],
+    "BeforeAgent":  [{ "hooks": [{ "name": "promptseam", "type": "command", "command": "promptseam ingest gemini BeforeAgent" }] }],
+    "AfterTool":    [{ "matcher": "run_shell_command|shell|bash", "hooks": [{ "name": "promptseam", "type": "command", "command": "promptseam ingest gemini AfterTool" }] }],
+    "AfterAgent":   [{ "hooks": [{ "name": "promptseam", "type": "command", "command": "promptseam ingest gemini AfterAgent" }] }],
+    "Notification": [{ "hooks": [{ "name": "promptseam", "type": "command", "command": "promptseam ingest gemini Notification" }] }]
   }
 }
 "#;
 
 const GENERIC_SETUP: &str = r#"# Any other harness (Cursor, OpenCode, Codex, Aider, shell scripts)
-clearhead emit session-start --harness <name> --session <id> [--slot 1..4]
-clearhead emit prompt-start  --harness <name> --session <id> --prompt "<text>"
-clearhead emit check         --harness <name> --session <id> --cmd "cargo test" --exit 0
-clearhead emit prompt-end    --harness <name> --session <id>
-clearhead emit attention     --harness <name> --session <id> --state waiting --reason "Approve"
+promptseam emit session-start --harness <name> --session <id> [--slot 1..4]
+promptseam emit prompt-start  --harness <name> --session <id> --prompt "<text>"
+promptseam emit check         --harness <name> --session <id> --cmd "cargo test" --exit 0
+promptseam emit prompt-end    --harness <name> --session <id>
+promptseam emit attention     --harness <name> --session <id> --state waiting --reason "Approve"
 "#;
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Claude Code hook payload translator (pure JSON -> Clearhead Protocol v1).
+//! Claude Code hook payload translator (pure JSON -> Promptseam Protocol v1).
 
 use serde_json::Value;
 
@@ -10,7 +10,7 @@ use crate::{
 };
 
 /// Translates one Claude Code hook stdin JSON object into a `TranslatedEvent`.
-/// Returns `Ok(None)` for hook events that clearhead intentionally ignores (e.g. Read/Edit).
+/// Returns `Ok(None)` for hook events that promptseam intentionally ignores (e.g. Read/Edit).
 pub fn translate(
     event_hint: Option<&str>,
     raw_json: &str,
@@ -116,7 +116,7 @@ mod tests {
     fn translates_claude_prompt_stop_check_and_permission_payloads() {
         let prompt_json = r#"{
             "session_id": "cc-1",
-            "cwd": "C:/dev/clearhead",
+            "cwd": "C:/dev/promptseam",
             "hook_event_name": "UserPromptSubmit",
             "prompt": "Add adapter tests"
         }"#;
@@ -133,7 +133,7 @@ mod tests {
 
         let check_ok = r#"{
             "session_id": "cc-1",
-            "cwd": "C:/dev/clearhead",
+            "cwd": "C:/dev/promptseam",
             "hook_event_name": "PostToolUse",
             "tool_name": "Bash",
             "tool_input": { "command": "cargo test --offline" },
@@ -151,7 +151,7 @@ mod tests {
 
         let check_fail = r#"{
             "session_id": "cc-1",
-            "cwd": "C:/dev/clearhead",
+            "cwd": "C:/dev/promptseam",
             "hook_event_name": "PostToolUseFailure",
             "tool_name": "Bash",
             "tool_input": { "command": "cargo clippy -- -D warnings" }
@@ -168,7 +168,7 @@ mod tests {
 
         let perm = r#"{
             "session_id": "cc-1",
-            "cwd": "C:/dev/clearhead",
+            "cwd": "C:/dev/promptseam",
             "hook_event_name": "PermissionRequest",
             "tool_name": "Bash"
         }"#;
@@ -183,7 +183,7 @@ mod tests {
 
         let edit = r#"{
             "session_id": "cc-1",
-            "cwd": "C:/dev/clearhead",
+            "cwd": "C:/dev/promptseam",
             "hook_event_name": "PostToolUse",
             "tool_name": "Edit",
             "tool_input": { "file_path": "src/main.rs" }

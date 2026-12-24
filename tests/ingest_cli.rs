@@ -1,4 +1,4 @@
-//! End-to-end subprocess tests for `clearhead ingest` (Claude Code & Gemini CLI) and `setup`.
+//! End-to-end subprocess tests for `promptseam ingest` (Claude Code & Gemini CLI) and `setup`.
 
 use std::{
     fs,
@@ -8,7 +8,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use clearhead::{
+use promptseam::{
     app::App,
     chain::{CheckStatus, SeamStatus},
     store,
@@ -19,7 +19,7 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 fn temp_repo(name: &str) -> (PathBuf, PathBuf, PathBuf) {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let root = std::env::temp_dir().join(format!(
-        "clearhead-ingest-test-{}-{}-{}",
+        "promptseam-ingest-test-{}-{}-{}",
         name,
         std::process::id(),
         id
@@ -54,10 +54,10 @@ fn temp_repo(name: &str) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 fn run_ingest(home: &Path, harness: &str, event: &str, payload: &str) -> String {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_clearhead"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_promptseam"))
         .args(["ingest", harness, event])
-        .env("CLEARHEAD_HOME", home)
-        .env_remove("CLEARHEAD_SLOT")
+        .env("PROMPTSEAM_HOME", home)
+        .env_remove("PROMPTSEAM_SLOT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -178,15 +178,15 @@ fn claude_and_gemini_ingest_build_verified_chains_with_real_git_snapshots() {
     // 3. Malformed stdin still exits 0 and prints {} (fail-open contract).
     assert_eq!(run_ingest(&home, "gemini", "BeforeAgent", "{broken"), "{}");
 
-    // 4. `clearhead setup` prints both Claude & Gemini configs.
-    let setup = Command::new(env!("CARGO_BIN_EXE_clearhead"))
+    // 4. `promptseam setup` prints both Claude & Gemini configs.
+    let setup = Command::new(env!("CARGO_BIN_EXE_promptseam"))
         .args(["setup", "all"])
         .output()
         .unwrap();
     assert!(setup.status.success());
     let text = String::from_utf8_lossy(&setup.stdout);
-    assert!(text.contains("clearhead ingest claude UserPromptSubmit"));
-    assert!(text.contains("clearhead ingest gemini BeforeAgent"));
+    assert!(text.contains("promptseam ingest claude UserPromptSubmit"));
+    assert!(text.contains("promptseam ingest gemini BeforeAgent"));
 
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&root2);

@@ -1,4 +1,4 @@
-# clearhead
+# promptseam
 
 A Rust terminal app (ratatui) about cognitive load, information efficiency, and trust while using coding agents.
 Read `README.md` and `PROTOCOL.md` first — ground rules: information-efficient, calm, and honest about what was not checked.

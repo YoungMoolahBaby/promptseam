@@ -1,6 +1,6 @@
-//! Universal, harness-agnostic `clearhead emit` CLI command.
+//! Universal, harness-agnostic `promptseam emit` CLI command.
 //!
-//! Any coding agent, plugin, shell alias, or script can record Clearhead v1 events
+//! Any coding agent, plugin, shell alias, or script can record Promptseam v1 events
 //! without needing a built-in adapter.
 
 use std::{
@@ -34,14 +34,15 @@ pub struct StructuredEmit {
 }
 
 pub const USAGE: &str = "\
-clearhead — calm, honest companion for coding agents
+promptseam — calm, honest companion for coding agents
 
 Usage:
-  clearhead                                Launch the TUI
-  clearhead setup [claude|gemini|generic]  Print hook setup snippets
-  clearhead ingest <claude|gemini> [event] Ingest native hook JSON from stdin
-  clearhead emit --json [--git-dir <dir>]  Read one v1 JSON event from stdin
-  clearhead emit <kind> [options]          Emit one structured v1 event
+  promptseam                                Launch the TUI
+  promptseam setup [claude|gemini|generic]  Print hook setup snippets
+  promptseam ingest <claude|gemini> [event] Ingest native hook JSON from stdin
+  promptseam emit --json [--git-dir <dir>]  Read one v1 JSON event from stdin
+  promptseam emit <kind> [options]          Emit one structured v1 event
+  promptseam -h, --help | -V, --version     Show help or version
 
 Kinds:
   session-start   --harness <h> --session <id> [--slot 1..4]
@@ -54,18 +55,18 @@ Common options:
   --repo <path>     Working-tree root (default: git toplevel or cwd)
   --git-dir <path>  Git metadata dir (default: git rev-parse --git-dir)
   --time <rfc3339>  Override timestamp (default: current local time)
-  --slot <1..4>     Pin session to quadrant 1..4 (also reads CLEARHEAD_SLOT)
+  --slot <1..4>     Pin session to quadrant 1..4 (also reads PROMPTSEAM_SLOT)
 ";
 
-/// Reads optional `CLEARHEAD_SLOT` env var (`1..=4`).
+/// Reads optional `PROMPTSEAM_SLOT` env var (`1..=4`).
 pub fn env_slot() -> Option<u8> {
-    std::env::var("CLEARHEAD_SLOT")
+    std::env::var("PROMPTSEAM_SLOT")
         .ok()
         .and_then(|v| v.parse::<u8>().ok())
         .and_then(|n| validate_slot(n).ok())
 }
 
-/// Pure argument parser for `clearhead emit ...`.
+/// Pure argument parser for `promptseam emit ...`.
 pub fn parse_emit_args(args: &[String], default_slot: Option<u8>) -> Result<EmitMode, String> {
     let Some(first) = args.first() else {
         return Err("missing event kind (or --json)".to_string());
@@ -225,8 +226,12 @@ fn parse_state_arg(raw: &str) -> Result<AttentionState, String> {
         .ok_or_else(|| format!("invalid --state '{raw}' (working|waiting|idle)"))
 }
 
-/// Runs `clearhead emit ...` against the local Git dir and global registry.
+/// Runs `promptseam emit ...` against the local Git dir and global registry.
 pub fn run_emit(args: &[String]) -> Result<(), String> {
+    if matches!(args.first().map(String::as_str), Some("-h" | "--help")) {
+        print!("{USAGE}");
+        return Ok(());
+    }
     let mode = parse_emit_args(args, env_slot())?;
     let (mut event, explicit_git_dir) = match mode {
         EmitMode::JsonStdin { git_dir } => {

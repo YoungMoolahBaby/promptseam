@@ -5,6 +5,8 @@ use std::{
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    thread,
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -33,18 +35,22 @@ pub fn normalize_path(path: &Path) -> String {
 
 /// Location of a worktree's event log inside its Git directory.
 pub fn events_path(git_dir: &Path) -> PathBuf {
-    git_dir.join("clearhead").join("events.jsonl")
+    git_dir.join("promptseam").join("events.jsonl")
 }
 
-/// Location of the global session registry (`~/.clearhead/sessions.json` or `$CLEARHEAD_HOME/sessions.json`).
+/// Location of the global session registry (`~/.promptseam/sessions.json` or `$PROMPTSEAM_HOME/sessions.json`).
 pub fn registry_path() -> Option<PathBuf> {
-    if let Ok(custom) = std::env::var("CLEARHEAD_HOME")
+    if let Ok(custom) = std::env::var("PROMPTSEAM_HOME")
         && !custom.trim().is_empty()
     {
         return Some(PathBuf::from(custom).join("sessions.json"));
     }
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
-    Some(PathBuf::from(home).join(".clearhead").join("sessions.json"))
+    Some(
+        PathBuf::from(home)
+            .join(".promptseam")
+            .join("sessions.json"),
+    )
 }
 
 /// Appends one validated v1 event as a single JSON line.
@@ -90,7 +96,7 @@ pub fn load_events(path: &Path) -> io::Result<LoadedEvents> {
     Ok(loaded)
 }
 
-/// One registered session in `~/.clearhead/sessions.json`.
+/// One registered session in `~/.promptseam/sessions.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionEntry {
     pub session_id: String,
@@ -102,7 +108,7 @@ pub struct SessionEntry {
     pub slot: Option<u8>,
 }
 
-/// Global index so one `clearhead` window discovers up to 4 active sessions across repos/worktrees.
+/// Global index so one `promptseam` window discovers up to 4 active sessions across repos/worktrees.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionRegistry {
     pub v: u32,
@@ -201,11 +207,23 @@ pub fn save_registry(path: &Path, registry: &SessionRegistry) -> io::Result<()> 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     fs::write(&tmp, json)?;
-    if let Err(err) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied && attempt < 3 => {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(10 * (attempt as u64 + 1)));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+        }
     }
-    Ok(())
+    let _ = fs::remove_file(&tmp);
+    Err(last_err
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "rename failed")))
 }
 
 /// Loads registry (resetting only if missing or corrupt JSON), upserts `entry`, and saves.
@@ -220,7 +238,7 @@ pub fn record_session(path: &Path, entry: SessionEntry) -> io::Result<()> {
 }
 
 /// Persists an event to the worktree's event log and updates the global registry if available.
-/// Shared by `clearhead emit` and all built-in harness ingest adapters.
+/// Shared by `promptseam emit` and all built-in harness ingest adapters.
 pub fn persist_event(git_dir: &Path, event: &Event) -> io::Result<()> {
     append_event(&events_path(git_dir), event)?;
     if let Some(reg_path) = registry_path() {
@@ -247,7 +265,7 @@ mod tests {
     fn temp_dir(name: &str) -> PathBuf {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "clearhead-store-test-{}-{}-{}",
+            "promptseam-store-test-{}-{}-{}",
             name,
             std::process::id(),
             id
