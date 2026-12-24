@@ -16,9 +16,13 @@ use crate::protocol::{self, Event, PROTOCOL_VERSION};
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Normalizes a filesystem path string for stable cross-platform session keys.
-/// Uses forward slashes and strips trailing slashes (preserving root like `/` or `C:/`).
+/// Uses forward slashes, uppercases Windows drive letters, and strips trailing slashes
+/// (preserving root like `/` or `C:/`).
 pub fn normalize_path_str(raw: &str) -> String {
     let mut s = raw.replace('\\', "/");
+    if s.len() >= 2 && s.as_bytes()[0].is_ascii_lowercase() && s.as_bytes()[1] == b':' {
+        s.replace_range(0..1, &s[0..1].to_ascii_uppercase());
+    }
     while s.len() > 1 && s.ends_with('/') {
         if s.len() == 3 && s.as_bytes()[1] == b':' {
             break;
@@ -278,8 +282,9 @@ mod tests {
     #[test]
     fn normalizes_paths_consistently() {
         assert_eq!(normalize_path_str(r"C:\dev\app\"), "C:/dev/app");
+        assert_eq!(normalize_path_str(r"c:\dev\app\"), "C:/dev/app");
         assert_eq!(normalize_path_str("C:/dev/app///"), "C:/dev/app");
-        assert_eq!(normalize_path_str("C:\\"), "C:/");
+        assert_eq!(normalize_path_str("c:\\"), "C:/");
         assert_eq!(normalize_path_str("/"), "/");
     }
 

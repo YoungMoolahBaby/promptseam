@@ -180,7 +180,8 @@ impl App {
         }
 
         // Always include the current repo in Git-only mode if not already represented.
-        if let Some(here) = git::discover_repo(&self.cwd) {
+        let cwd_repo = git::discover_repo(&self.cwd);
+        if let Some(here) = &cwd_repo {
             let here_repo = store::normalize_path(&here.root);
             let already = loaded.iter().any(|s| s.repo == here_repo);
             if !already && loaded.len() < MAX_SESSIONS {
@@ -192,13 +193,23 @@ impl App {
         self.sessions = loaded;
         self.watched_mtimes = watched;
 
-        if let Some((prev_repo, prev_sid)) = prev_key
-            && let Some(idx) = self
+        if let Some((prev_repo, prev_sid)) = prev_key {
+            if let Some(idx) = self
                 .sessions
                 .iter()
                 .position(|s| s.repo == prev_repo && s.session_id == prev_sid)
-        {
-            self.active_session = idx;
+            {
+                self.active_session = idx;
+            } else if self.active_session >= self.sessions.len() {
+                self.active_session = 0;
+            }
+        } else if let Some(here) = &cwd_repo {
+            let here_repo = store::normalize_path(&here.root);
+            if let Some(idx) = self.sessions.iter().position(|s| s.repo == here_repo) {
+                self.active_session = idx;
+            } else {
+                self.active_session = 0;
+            }
         } else if self.active_session >= self.sessions.len() {
             self.active_session = 0;
         }
@@ -305,6 +316,36 @@ impl App {
             .unwrap_or(0);
         let next = (cur as isize + delta).clamp(0, rows.len().saturating_sub(1) as isize) as usize;
         self.selected = Some(rows[next].id.clone());
+        self.status_note = None;
+    }
+
+    pub fn jump_top(&mut self) {
+        if let Some(diff) = &mut self.diff {
+            diff.scroll = 0;
+            return;
+        }
+        if self.strip_mode {
+            self.select_session(0);
+            return;
+        }
+        let rows = self.visible_rows();
+        self.selected = rows.first().map(|r| r.id.clone());
+        self.status_note = None;
+    }
+
+    pub fn jump_bottom(&mut self) {
+        if let Some(diff) = &mut self.diff {
+            diff.scroll = diff.lines.len().saturating_sub(1);
+            return;
+        }
+        if self.strip_mode {
+            if !self.sessions.is_empty() {
+                self.select_session(self.sessions.len() - 1);
+            }
+            return;
+        }
+        let rows = self.visible_rows();
+        self.selected = rows.last().map(|r| r.id.clone());
         self.status_note = None;
     }
 
@@ -449,7 +490,11 @@ pub fn order_registry_entries(entries: &[SessionEntry]) -> Vec<SessionEntry> {
         .filter(|e| e.slot.is_none())
         .cloned()
         .collect();
-    unpinned.sort_by(|a, b| b.last_seen.cmp(&a.last_seen));
+    unpinned.sort_by(|a, b| {
+        let ta = OffsetDateTime::parse(&a.last_seen, &Rfc3339).ok();
+        let tb = OffsetDateTime::parse(&b.last_seen, &Rfc3339).ok();
+        tb.cmp(&ta).then_with(|| b.last_seen.cmp(&a.last_seen))
+    });
 
     pinned.extend(unpinned);
     pinned
@@ -1191,5 +1236,24 @@ mod tests {
         let selected = select_display_sessions(&ordered);
         let ids: Vec<&str> = selected.iter().map(|e| e.session_id.as_str()).collect();
         assert_eq!(ids, vec!["a_pinned", "a_now", "a_peer", "b_now"]);
+    }
+
+    #[test]
+    fn order_registry_entries_sorts_mixed_timezone_offsets_chronologically() {
+        let mk = |sid: &str, time: &str| SessionEntry {
+            session_id: sid.to_string(),
+            harness: "claude".to_string(),
+            repo: format!("C:/dev/{sid}"),
+            git_dir: format!("C:/dev/{sid}/.git"),
+            last_seen: time.to_string(),
+            slot: None,
+        };
+        // 22:00-08:00 == 06:00Z, which is 1 hour NEWER than 05:00Z despite sorting lower as a string.
+        let ordered = order_registry_entries(&[
+            mk("utc_older", "2026-12-23T05:00:00Z"),
+            mk("pst_newer", "2026-12-22T22:00:00-08:00"),
+        ]);
+        assert_eq!(ordered[0].session_id, "pst_newer");
+        assert_eq!(ordered[1].session_id, "utc_older");
     }
 }

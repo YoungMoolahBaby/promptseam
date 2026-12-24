@@ -52,6 +52,7 @@ pub(crate) fn parse_hook_envelope(
     let hook = raw
         .get("hook_event_name")
         .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
         .or(event_hint)
         .ok_or_else(|| "missing hook_event_name".to_string())?
         .to_string();
@@ -205,6 +206,7 @@ pub fn attach_snapshot(payload: EventPayload, repo: &Path, git_dir: &Path) -> Ev
 pub fn classify_check_command(command: &str) -> Option<String> {
     const PREFIXES: &[&str] = &[
         "cargo test",
+        "cargo nextest run",
         "cargo clippy",
         "cargo check",
         "cargo fmt --check",
@@ -213,6 +215,9 @@ pub fn classify_check_command(command: &str) -> Option<String> {
         "python3 -m pytest",
         "python -m unittest",
         "python3 -m unittest",
+        "uv run pytest",
+        "uv run ruff check",
+        "uv run mypy",
         "mypy",
         "pyright",
         "ruff check",
@@ -226,17 +231,22 @@ pub fn classify_check_command(command: &str) -> Option<String> {
         "pnpm run test",
         "pnpm run lint",
         "pnpm run check",
+        "pnpm run typecheck",
         "yarn test",
         "bun test",
+        "bun run test",
         "vitest",
         "npx vitest",
         "jest",
         "npx jest",
+        "playwright test",
+        "npx playwright test",
         "tsc",
         "npx tsc",
         "eslint",
         "npx eslint",
         "biome check",
+        "npx biome check",
         "go test",
         "go vet",
         "golangci-lint",
@@ -248,6 +258,8 @@ pub fn classify_check_command(command: &str) -> Option<String> {
         "bundle exec rspec",
         "mvn test",
         "gradle test",
+        "mix test",
+        "zig build test",
     ];
 
     let mut matched: Option<String> = None;
@@ -285,7 +297,7 @@ fn split_shell_segments(cmd: &str) -> Vec<&str> {
             None => {
                 if b == b'\'' || b == b'"' {
                     quote = Some(b);
-                } else if b == b';' {
+                } else if b == b';' || b == b'\n' || b == b'\r' {
                     out.push(&cmd[start..i]);
                     start = i + 1;
                 } else if i + 1 < bytes.len()
@@ -435,10 +447,23 @@ mod tests {
             classify_check_command("pytest tests/test_auth.py"),
             Some("pytest tests/test_auth.py".to_string())
         );
+        assert_eq!(
+            classify_check_command("cd backend\nuv run pytest -q"),
+            Some("uv run pytest -q".to_string())
+        );
         // Delimiters inside quotes must not trigger false matches.
         assert_eq!(classify_check_command(r#"echo "done; cargo test""#), None);
         assert_eq!(classify_check_command("git status"), None);
         assert_eq!(classify_check_command("pytest_helper run"), None);
+    }
+
+    #[test]
+    fn blank_hook_event_name_falls_back_to_event_hint() {
+        let raw = r#"{"hook_event_name":"  ","session_id":"s1","cwd":"C:/dev/app"}"#;
+        let env = parse_hook_envelope(Some("Stop"), raw, "default")
+            .unwrap()
+            .unwrap();
+        assert_eq!(env.hook, "Stop");
     }
 
     #[test]

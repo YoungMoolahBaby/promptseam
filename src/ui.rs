@@ -455,10 +455,16 @@ fn render_tree_row(
             }
         }
         RowKind::ActiveHeader => {
-            let heading = session.chain.active.heading.as_deref().unwrap_or("Active");
             let files_n = session.chain.active.uncommitted_files.len();
-            spans.push(Span::styled("● Active: ", theme.accent()));
-            spans.push(Span::raw(heading.to_string()));
+            match session.chain.active.heading.as_deref() {
+                Some(heading) if !heading.is_empty() => {
+                    spans.push(Span::styled("● Active: ", theme.accent()));
+                    spans.push(Span::raw(sanitize_inline(heading)));
+                }
+                _ => {
+                    spans.push(Span::styled("● Active", theme.accent()));
+                }
+            }
             if files_n > 0 {
                 spans.push(Span::styled(format!(" ({files_n}f)"), theme.muted()));
             }
@@ -689,6 +695,12 @@ fn draw_trust_panel(
                         f.path, f.added, f.removed
                     )));
                 }
+                if turn.files.len() > 6 {
+                    lines.push(Line::from(Span::styled(
+                        format!("  … +{} more", turn.files.len() - 6),
+                        theme.muted(),
+                    )));
+                }
             }
         }
         Some(RowKind::Commit(ci)) => {
@@ -711,6 +723,12 @@ fn draw_trust_panel(
                 )));
                 for f in commit.files.iter().take(6) {
                     lines.push(Line::from(format!("  {f}")));
+                }
+                if commit.files.len() > 6 {
+                    lines.push(Line::from(Span::styled(
+                        format!("  … +{} more", commit.files.len() - 6),
+                        theme.muted(),
+                    )));
                 }
             }
         }
@@ -785,6 +803,12 @@ fn draw_trust_panel(
                     lines.push(Line::from(format!(
                         "  {} (+{} -{})",
                         f.path, f.added, f.removed
+                    )));
+                }
+                if a.uncommitted_files.len() > 6 {
+                    lines.push(Line::from(Span::styled(
+                        format!("  … +{} more", a.uncommitted_files.len() - 6),
+                        theme.muted(),
                     )));
                 }
             }
@@ -888,18 +912,40 @@ fn draw_diff(frame: &mut Frame, area: Rect, diff: &DiffView, theme: Theme) {
 }
 
 fn style_diff_line(line: &str, theme: Theme) -> Line<'static> {
-    let style = if line.starts_with('+') && !line.starts_with("+++") {
+    let clean = sanitize_diff_line(line);
+    let style = if clean.starts_with('+') && !clean.starts_with("+++") {
         theme.ok()
-    } else if line.starts_with('-') && !line.starts_with("---") {
+    } else if clean.starts_with('-') && !clean.starts_with("---") {
         theme.err()
-    } else if line.starts_with("@@") {
+    } else if clean.starts_with("@@") {
         theme.accent()
-    } else if line.starts_with("diff ") || line.starts_with("---") || line.starts_with("+++") {
+    } else if clean.starts_with("diff ") || clean.starts_with("---") || clean.starts_with("+++") {
         theme.muted()
     } else {
         Style::new()
     };
-    Line::from(Span::styled(line.to_string(), style))
+    Line::from(Span::styled(clean, style))
+}
+
+/// Expands tabs to 4 spaces and strips raw control characters so diffs never corrupt box borders.
+fn sanitize_diff_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    for ch in line.chars() {
+        if ch == '\t' {
+            out.push_str("    ");
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Strips control characters from single-line labels/prompts.
+fn sanitize_inline(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch == '\t' { ' ' } else { ch })
+        .filter(|ch| !ch.is_control())
+        .collect()
 }
 
 fn format_attention(
@@ -952,14 +998,15 @@ fn sum_stats(files: &[crate::git::FileStat]) -> (usize, usize) {
 }
 
 fn one_line_snippet(text: &str, max_chars: usize) -> String {
-    let first = text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("");
+    let first = sanitize_inline(
+        text.lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or(""),
+    );
     let count = first.chars().count();
     if count <= max_chars {
-        first.to_string()
+        first
     } else {
         let mut s: String = first.chars().take(max_chars.saturating_sub(1)).collect();
         s.push('…');
@@ -1129,5 +1176,25 @@ mod tests {
         app.sessions[0].chain.attention_reason = Some("Approve bash".to_string());
         let screen = render(&app, 64, 16, Theme::mono());
         assert!(screen.contains("! WAIT: Approve bash"));
+    }
+
+    #[test]
+    fn active_header_does_not_stutter_and_diff_sanitizes_tabs_and_control_chars() {
+        let mut app = rich_app();
+        app.sessions[0].chain.active.heading = None;
+        let screen = render(&app, 100, 16, Theme::mono());
+        assert!(!screen.contains("Active: Active"));
+        assert!(screen.contains("● Active"));
+
+        app.diff = Some(DiffView {
+            title: "Makefile".to_string(),
+            lines: vec!["+\t\x1b[31mbuild\x07".to_string()],
+            scroll: 0,
+        });
+        let diff_screen = render(&app, 80, 10, Theme::mono());
+        assert!(diff_screen.contains("+    [31mbuild"));
+        assert!(!diff_screen.contains('\t'));
+        assert!(!diff_screen.contains('\x1b'));
+        assert!(!diff_screen.contains('\x07'));
     }
 }

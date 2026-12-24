@@ -209,6 +209,7 @@ pub fn diff_unified(
         args.push(path);
     }
     let out = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(repo)
         .args(&args)
@@ -273,6 +274,7 @@ fn write_shadow_tree(repo: &Path, git_dir: &Path, has_head: bool) -> Option<Stri
         return None;
     }
     let out = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(repo)
         .env("GIT_INDEX_FILE", &tmp_path)
@@ -289,6 +291,7 @@ fn write_shadow_tree(repo: &Path, git_dir: &Path, has_head: bool) -> Option<Stri
 
 fn run_git_with_index(repo: &Path, index_path: &Path, args: &[&str]) -> bool {
     Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(repo)
         .env("GIT_INDEX_FILE", index_path)
@@ -303,6 +306,7 @@ fn rev_parse(dir: &Path, flag: &str) -> Option<String> {
 
 fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(dir)
         .args(args)

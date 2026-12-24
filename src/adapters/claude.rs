@@ -63,6 +63,8 @@ pub fn translate(
                     env.raw
                         .get("message")
                         .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                         .map(ToString::to_string)
                 })
                 .or_else(|| Some("Permission requested".to_string()));

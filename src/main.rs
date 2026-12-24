@@ -118,6 +118,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Down | KeyCode::Char('j') => app.move_selection(1),
         KeyCode::PageUp => app.move_selection(-10),
         KeyCode::PageDown => app.move_selection(10),
+        KeyCode::Home => app.jump_top(),
+        KeyCode::End => app.jump_bottom(),
         KeyCode::Enter => app.expand_or_open(),
         KeyCode::Right | KeyCode::Char('l') => app.expand_right(),
         KeyCode::Left | KeyCode::Char('h') => app.collapse_or_parent(),
