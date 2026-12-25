@@ -209,21 +209,25 @@ fn antigravity_ingest_records_a_prompt_and_a_check() {
         let payload = format!(r#"{{ "conversationId": "agy-live", "cwd": {cwd}{extra} }}"#);
         assert_eq!(run_ingest(&home, "antigravity", event, &payload), "{}");
     };
+    agy("SessionStart", "");
     agy(
         "PreInvocation",
         r#", "invocationNum": 0, "lastUserInput": "Test it""#,
     );
+    fs::write(repo.join("lib.rs"), "pub fn one() -> i32 { 2 }\n").unwrap();
     agy(
         "PostToolUse",
         r#", "error": "", "result": "Command exited with code 0.\n\nCommand output:\nok\n",
            "toolCall": { "name": "run_command", "args": { "CommandLine": "cargo test" } }"#,
     );
+    agy("Stop", "");
     let app = App::load(repo.clone(), Some(home.join("sessions.json")));
     assert_eq!(app.sessions.len(), 1);
     let chain = &app.sessions[0].chain;
     assert_eq!(chain.harness.as_deref(), Some("antigravity"));
     assert_eq!(chain.active.prompts.len(), 1);
     assert_eq!(chain.active.check_summary, CheckStatus::Passed);
+    assert_eq!(chain.active.live_seam, SeamStatus::Clean);
 
     let _ = fs::remove_dir_all(&root);
 }

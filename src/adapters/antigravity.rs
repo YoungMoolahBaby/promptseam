@@ -1,5 +1,7 @@
 //! Antigravity CLI (`agy`) hook payload translator (pure JSON -> Promptseam Protocol v1).
 
+use std::path::PathBuf;
+
 use serde_json::Value;
 
 use crate::{
@@ -60,10 +62,27 @@ pub fn translate(
     Ok(Some(TranslatedEvent {
         harness: "antigravity",
         session_id: session_id.to_string(),
-        cwd: resolve_cwd(&raw)?,
+        cwd: resolve_antigravity_cwd(&raw)?,
         time: None,
         payload,
     }))
+}
+
+/// Resolves the repo directory from `cwd`, falling back to `workspacePaths[0]` before the hook
+/// process's own working directory (which `agy` sets to the folder containing `hooks.json`).
+fn resolve_antigravity_cwd(raw: &Value) -> Result<PathBuf, String> {
+    let non_empty = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(cwd) =
+        non_empty(raw.get("cwd")).or_else(|| non_empty(raw.pointer("/workspacePaths/0")))
+    {
+        return Ok(cwd);
+    }
+    resolve_cwd(raw)
 }
 
 fn extract_command_check(raw: &Value) -> Option<EventPayload> {
@@ -83,13 +102,28 @@ fn extract_command_check(raw: &Value) -> Option<EventPayload> {
 /// Reads N from the `Command exited with code N.` line of a `run_command` result.
 ///
 /// The payload's `error` field is empty even when the command exits non-zero, so this line is the
-/// only sign of failure. Only a `Duration:` line may come before it: anything further down can be
-/// the command's own output.
+/// only sign of failure. Only Antigravity's truncation preamble and `Duration:` lines may come
+/// before it: anything further down can be the command's own output.
 fn parse_exit_code(result: &str) -> Option<i64> {
-    result
+    let mut lines = result
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with("Duration:"))?
+        .filter(|line| !line.is_empty())
+        .peekable();
+    if lines
+        .peek()
+        .is_some_and(|line| line.starts_with("The tool's output was truncated "))
+    {
+        lines.next();
+        if lines
+            .peek()
+            .is_some_and(|line| line.starts_with("Here is a preview "))
+        {
+            lines.next();
+        }
+    }
+    lines
+        .find(|line| !line.starts_with("Duration:"))?
         .strip_prefix("Command exited with code ")?
         .strip_suffix('.')?
         .parse()
@@ -158,6 +192,17 @@ mod tests {
         assert_eq!(run_command("make test", failed), check("make test", false));
         assert_eq!(run_command("make test | tail", passed), None);
 
+        let truncated_pass = "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/out.txt.\n\nHere is a preview with the middle of the output truncated:\nCommand exited with code 0.\n\nCommand output:\nok\n";
+        assert_eq!(
+            run_command("make test", truncated_pass),
+            check("make test", true)
+        );
+        let truncated_fail = "The tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\nDuration: 4s\nCommand exited with code 1.\n\nCommand output:\nfail\n";
+        assert_eq!(
+            run_command("make test", truncated_fail),
+            check("make test", false)
+        );
+
         // Without the line there is no result, whatever the command itself printed.
         for unknown in [
             "Command output:\nCommand exited with code 0.\n",
@@ -178,5 +223,17 @@ mod tests {
         assert_eq!(translate(None, sub).unwrap(), None);
         let view = r#", "toolCall": { "name": "view_file", "args": {} }, "result": "x""#;
         assert_eq!(hook("PostToolUse", view), None);
+    }
+
+    #[test]
+    fn falls_back_to_workspace_paths_when_cwd_is_missing_or_blank() {
+        for cwd_field in ["", r#""cwd": "  ","#] {
+            let raw = format!(
+                r#"{{ "hookEventName": "SessionStart", "conversationId": "ag-1",
+                     {cwd_field} "workspacePaths": ["C:/dev/workspace-a", "C:/dev/workspace-b"] }}"#
+            );
+            let ev = translate(None, &raw).unwrap().unwrap();
+            assert_eq!(ev.cwd, PathBuf::from("C:/dev/workspace-a"));
+        }
     }
 }

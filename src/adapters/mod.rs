@@ -284,10 +284,23 @@ fn may_end_with_zero(segment: &str) -> bool {
 /// Whether a flag makes a check command print something and exit 0 without checking anything, as in
 /// `cargo test --no-run`, `tsc --version` or `make test -n`.
 fn checks_nothing(cmd: &str, segment: &str) -> bool {
-    let tool = cmd.trim_start_matches("npx ");
+    let lower = cmd.to_ascii_lowercase();
+    let tool = lower.trim_start_matches("npx ");
     segment.split_whitespace().any(|flag| match flag {
-        "--help" | "-h" | "--version" | "-V" | "--no-run" | "--collect-only" | "--co"
-        | "--list" | "--dry-run" | "--just-print" | "--if-present" | "-DskipTests" => true,
+        "--help"
+        | "-h"
+        | "--version"
+        | "-V"
+        | "--no-run"
+        | "--collect-only"
+        | "--co"
+        | "--list"
+        | "--dry-run"
+        | "--just-print"
+        | "--if-present"
+        | "-DskipTests"
+        | "-DskipTests=true"
+        | "-Dmaven.test.skip=true" => true,
         "-n" | "-q" | "-t" => tool.starts_with("make "),
         "-v" => ["make ", "tsc ", "eslint "]
             .iter()
@@ -738,9 +751,13 @@ mod tests {
             "echo a|exit && make test",
             "return && make test",
             "make test -n",
+            "MAKE test -n",
             "make test --help",
             "cargo test --no-run",
+            "mvn test -DskipTests=true",
+            "mvn test -Dmaven.test.skip=true",
             "npx tsc --version",
+            "NPX tsc -v",
             "tsc -v",
             // Syntax that is not followed. These run nothing, or not in the order it seems.
             "echo $(cd app && make test -q)",

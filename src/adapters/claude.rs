@@ -113,7 +113,8 @@ fn ran_in_background(val: &Value) -> bool {
         .and_then(Value::as_bool)
         == Some(true);
     let task_id = val.pointer("/tool_response/backgroundTaskId");
-    requested || task_id.is_some_and(|id| !id.is_null())
+    requested
+        || task_id.is_some_and(|id| !id.is_null() && id.as_str().is_none_or(|s| !s.is_empty()))
 }
 
 #[cfg(test)]
@@ -207,6 +208,23 @@ mod tests {
             });
             assert_eq!(check, expected, "{event} {input}");
         }
+
+        let empty_task_id = r#"{
+            "session_id": "cc-1",
+            "cwd": "C:/dev/promptseam",
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "make test" },
+            "tool_response": { "backgroundTaskId": "" }
+        }"#;
+        assert_eq!(
+            translate(None, empty_task_id).unwrap().map(|ev| ev.payload),
+            Some(EventPayload::Check {
+                cmd: "make test".to_string(),
+                passed: true,
+                git: None,
+            })
+        );
 
         let perm = r#"{
             "session_id": "cc-1",
