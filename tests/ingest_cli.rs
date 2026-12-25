@@ -187,7 +187,43 @@ fn claude_and_gemini_ingest_build_verified_chains_with_real_git_snapshots() {
     let text = String::from_utf8_lossy(&setup.stdout);
     assert!(text.contains("promptseam ingest claude UserPromptSubmit"));
     assert!(text.contains("promptseam ingest gemini BeforeAgent"));
+    assert!(text.contains("promptseam ingest antigravity PreInvocation"));
+    let agy_only = Command::new(env!("CARGO_BIN_EXE_promptseam"))
+        .args(["setup", "antigravity"])
+        .output()
+        .unwrap();
+    let agy_only = String::from_utf8_lossy(&agy_only.stdout);
+    assert!(agy_only.contains("promptseam ingest antigravity PostToolUse"));
+    assert!(!agy_only.contains("promptseam ingest claude"));
 
     let _ = fs::remove_dir_all(&root);
     let _ = fs::remove_dir_all(&root2);
+}
+
+#[test]
+fn antigravity_ingest_records_a_prompt_and_a_check() {
+    let (root, home, repo) = temp_repo("agy-flow");
+    // Antigravity, with the event name only on the command line, as `setup` prints it.
+    let agy = |event: &str, extra: &str| {
+        let cwd = serde_json::json!(store::normalize_path(&repo));
+        let payload = format!(r#"{{ "conversationId": "agy-live", "cwd": {cwd}{extra} }}"#);
+        assert_eq!(run_ingest(&home, "antigravity", event, &payload), "{}");
+    };
+    agy(
+        "PreInvocation",
+        r#", "invocationNum": 0, "lastUserInput": "Test it""#,
+    );
+    agy(
+        "PostToolUse",
+        r#", "error": "", "result": "Command exited with code 0.\n\nCommand output:\nok\n",
+           "toolCall": { "name": "run_command", "args": { "CommandLine": "cargo test" } }"#,
+    );
+    let app = App::load(repo.clone(), Some(home.join("sessions.json")));
+    assert_eq!(app.sessions.len(), 1);
+    let chain = &app.sessions[0].chain;
+    assert_eq!(chain.harness.as_deref(), Some("antigravity"));
+    assert_eq!(chain.active.prompts.len(), 1);
+    assert_eq!(chain.active.check_summary, CheckStatus::Passed);
+
+    let _ = fs::remove_dir_all(&root);
 }

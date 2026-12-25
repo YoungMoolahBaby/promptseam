@@ -20,7 +20,7 @@ Every line in `events.jsonl` is one UTF-8 JSON object:
 | `v` | `u32` | yes | Schema version (`1`) |
 | `time` | `string` | yes | RFC 3339 timestamp with local offset (e.g. `2026-12-22T22:10:00-08:00`) |
 | `kind` | `string` | yes | Event kind (see below) |
-| `harness` | `string` | yes | Source tool (e.g. `claude`, `gemini`, `cursor`, `opencode`, `manual`) |
+| `harness` | `string` | yes | Source tool (e.g. `claude`, `gemini`, `antigravity`, `cursor`, `opencode`, `manual`) |
 | `session_id` | `string` | yes | Stable ID for the agent session |
 | `repo` | `string` | yes | Working-tree root path |
 | `slot` | `u8` (`1..=4`) | no | Optional quadrant pin |

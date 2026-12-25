@@ -2,6 +2,7 @@
 //!
 //! Adding a new coding harness requires only one small parser module returning `TranslatedEvent`.
 
+pub mod antigravity;
 pub mod claude;
 pub mod gemini;
 
@@ -62,13 +63,7 @@ pub(crate) fn parse_hook_envelope(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(default_session)
         .to_string();
-    let cwd = raw
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .ok_or_else(|| "missing cwd".to_string())?;
+    let cwd = resolve_cwd(&raw)?;
     let time = raw
         .get("timestamp")
         .and_then(Value::as_str)
@@ -81,6 +76,16 @@ pub(crate) fn parse_hook_envelope(
         time,
         raw,
     }))
+}
+
+/// Reads `cwd` from a hook payload, falling back to the process's own working directory.
+pub(crate) fn resolve_cwd(raw: &Value) -> Result<PathBuf, String> {
+    raw.get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .ok_or_else(|| "missing cwd".to_string())
 }
 
 /// Checks whether a hook's `tool_response` (or root payload) indicates command failure.
@@ -123,7 +128,9 @@ fn json_value_is_truthy_error(v: &Value) -> bool {
 /// broken hook payload or non-Git directory never blocks the user's coding agent.
 pub fn run_ingest(args: &[String]) -> Result<(), String> {
     let Some(harness) = args.first().map(String::as_str) else {
-        return Err("usage: promptseam ingest <claude|gemini> [event_name]".to_string());
+        return Err(
+            "usage: promptseam ingest <claude|gemini|antigravity> [event_name]".to_string(),
+        );
     };
     if matches!(harness, "-h" | "--help") {
         print!("{}", emit::USAGE);
@@ -137,9 +144,10 @@ pub fn run_ingest(args: &[String]) -> Result<(), String> {
     let translated = match harness {
         "claude" => claude::translate(event_hint, &raw),
         "gemini" => gemini::translate(event_hint, &raw),
+        "antigravity" => antigravity::translate(event_hint, &raw),
         other => {
             return Err(format!(
-                "unknown harness '{other}' (supported: claude, gemini; or use `promptseam emit`)"
+                "unknown harness '{other}' (supported: claude, gemini, antigravity; or use `promptseam emit`)"
             ));
         }
     };
@@ -564,16 +572,22 @@ pub fn run_setup(args: &[String]) -> Result<(), String> {
             print!("{SETUP_NOTE}{GEMINI_SETUP}");
             Ok(())
         }
+        "antigravity" => {
+            print!("{SETUP_NOTE}{ANTIGRAVITY_SETUP}");
+            Ok(())
+        }
         "generic" => {
             print!("{SETUP_NOTE}{GENERIC_SETUP}");
             Ok(())
         }
         "all" => {
-            print!("{SETUP_NOTE}{CLAUDE_SETUP}\n{GEMINI_SETUP}\n{GENERIC_SETUP}");
+            print!(
+                "{SETUP_NOTE}{CLAUDE_SETUP}\n{GEMINI_SETUP}\n{ANTIGRAVITY_SETUP}\n{GENERIC_SETUP}"
+            );
             Ok(())
         }
         other => Err(format!(
-            "unknown setup target '{other}' (expected: claude, gemini, generic, or all)"
+            "unknown setup target '{other}' (expected: claude, gemini, antigravity, generic, or all)"
         )),
     }
 }
@@ -603,6 +617,17 @@ const GEMINI_SETUP: &str = r#"# Gemini CLI — add to .gemini/settings.json (or 
     "AfterTool":    [{ "matcher": "run_shell_command|shell|bash", "hooks": [{ "name": "promptseam", "type": "command", "command": "promptseam ingest gemini AfterTool" }] }],
     "AfterAgent":   [{ "hooks": [{ "name": "promptseam", "type": "command", "command": "promptseam ingest gemini AfterAgent" }] }],
     "Notification": [{ "hooks": [{ "name": "promptseam", "type": "command", "command": "promptseam ingest gemini Notification" }] }]
+  }
+}
+"#;
+
+const ANTIGRAVITY_SETUP: &str = r#"# Antigravity CLI (agy) — add to ~/.gemini/config/hooks.json (or .agents/hooks.json)
+{
+  "promptseam": {
+    "SessionStart":  [{ "type": "command", "command": "promptseam ingest antigravity SessionStart" }],
+    "PreInvocation": [{ "type": "command", "command": "promptseam ingest antigravity PreInvocation" }],
+    "PostToolUse":   [{ "matcher": "run_command", "hooks": [{ "type": "command", "command": "promptseam ingest antigravity PostToolUse" }] }],
+    "Stop":          [{ "type": "command", "command": "promptseam ingest antigravity Stop" }]
   }
 }
 "#;

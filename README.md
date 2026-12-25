@@ -25,9 +25,10 @@ promptseam                 # works immediately in any Git repo (Git-only mode)
 Connect your coding agent (prints copy-pasteable hook configs without editing dotfiles):
 
 ```bash
-promptseam setup claude    # Claude Code (.claude/settings.json)
-promptseam setup gemini    # Gemini CLI (.gemini/settings.json)
-promptseam setup generic   # Any other harness via `promptseam emit`
+promptseam setup claude       # Claude Code (.claude/settings.json)
+promptseam setup gemini       # Gemini CLI (.gemini/settings.json)
+promptseam setup antigravity  # Antigravity CLI (~/.gemini/config/hooks.json)
+promptseam setup generic      # Any other harness via `promptseam emit`
 ```
 
 ## Layouts & Keys
