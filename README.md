@@ -12,7 +12,7 @@ A calm, harness-agnostic terminal companion for coding agents. Built to keep cog
 
 - **Commits + Timestamped Prompts:** Settled commits fold to 1 line; active prompts stay visible with verbatim text and wall-clock timestamps. Uniform `▸`/`▾` dropdowns expand Commits → Prompts/Gaps → Files → Inline Diff.
 - **Between-Prompt Seam Verification:** Zero-impact Git shadow snapshots (`GIT_INDEX_FILE` + `git write-tree`) before and after every prompt prove whether anything changed outside a prompt — without touching `.git/index`, `git status`, or `git stash`.
-- **Fresh vs. Stale Checks:** Observed verification commands (`cargo test`, `pytest`, `npm test`, `go test`, …) are bound to the working-tree SHA: `✓ passed` · `✗ failed` · `~ stale` (edited after run) · `? not checked`.
+- **Fresh vs. Stale Checks:** Observed verification commands (`cargo test`, `pytest`, `npm test`, `go test`, …) are bound to the working-tree SHA: `✓ passed` · `✗ failed` · `~ stale` (edited after run) · `? not checked`. A pass is recorded only when the command line's exit code proves it: `cargo test | tail` exits 0 even when tests fail, so it is not logged as passed. Neither is a run with a flag that checks nothing, such as `--help` or `--no-run`.
 - **Multi-Session (up to 4):** One `promptseam` window tracks up to 4 sessions across repos/worktrees via `~/.promptseam/sessions.json` (`%USERPROFILE%\.promptseam\sessions.json` on Windows; override with `PROMPTSEAM_HOME`), with `[`/`]` quadrant slot pinning (or `PROMPTSEAM_SLOT=1..4`).
 
 ## Quick Start

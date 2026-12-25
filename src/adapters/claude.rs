@@ -3,9 +3,7 @@
 use serde_json::Value;
 
 use crate::{
-    adapters::{
-        TranslatedEvent, classify_check_command, parse_hook_envelope, response_indicates_failure,
-    },
+    adapters::{TranslatedEvent, check_payload, parse_hook_envelope, response_indicates_failure},
     protocol::{AttentionState, EventPayload},
 };
 
@@ -96,18 +94,26 @@ fn extract_bash_check(val: &Value, is_failure_hook: bool) -> Option<EventPayload
     if !tool_name.eq_ignore_ascii_case("bash") {
         return None;
     }
+    let failed = is_failure_hook || response_indicates_failure(val);
+    if !failed && ran_in_background(val) {
+        return None;
+    }
     let command = val
         .get("tool_input")
         .and_then(|v| v.get("command"))
         .and_then(Value::as_str)?;
-    let cmd = classify_check_command(command)?;
-    let passed = !is_failure_hook && !response_indicates_failure(val);
+    check_payload(command, failed)
+}
 
-    Some(EventPayload::Check {
-        cmd,
-        passed,
-        git: None,
-    })
+/// A background command's hook fires when it is launched or moved to the background, so there is
+/// no result yet.
+fn ran_in_background(val: &Value) -> bool {
+    let requested = val
+        .pointer("/tool_input/run_in_background")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let task_id = val.pointer("/tool_response/backgroundTaskId");
+    requested || task_id.is_some_and(|id| !id.is_null())
 }
 
 #[cfg(test)]
@@ -167,6 +173,40 @@ mod tests {
                 git: None,
             }
         );
+
+        for unfinished in [
+            r#""tool_input": { "command": "cargo test", "run_in_background": true }"#,
+            r#""tool_input": { "command": "cargo test" }, "tool_response": { "backgroundTaskId": "b1" }"#,
+        ] {
+            let raw = format!(
+                r#"{{ "session_id": "cc-1", "cwd": "C:/dev/promptseam",
+                     "hook_event_name": "PostToolUse", "tool_name": "Bash", {unfinished} }}"#
+            );
+            assert_eq!(translate(None, &raw).unwrap(), None, "{unfinished}");
+        }
+
+        for (event, input, passed) in [
+            ("PostToolUse", r#"{ "command": "make test | tail" }"#, None),
+            ("PostToolUse", r#"{ "command": "make test" }"#, Some(true)),
+            (
+                "PostToolUseFailure",
+                r#"{ "command": "make test", "run_in_background": true }"#,
+                Some(false),
+            ),
+        ] {
+            let raw = format!(
+                r#"{{ "session_id": "cc-1", "cwd": "C:/dev/promptseam", "hook_event_name": "{event}",
+                     "tool_name": "Bash", "tool_input": {input},
+                     "tool_response": {{ "backgroundTaskId": null }} }}"#
+            );
+            let check = translate(None, &raw).unwrap().map(|ev| ev.payload);
+            let expected = passed.map(|passed| EventPayload::Check {
+                cmd: "make test".to_string(),
+                passed,
+                git: None,
+            });
+            assert_eq!(check, expected, "{event} {input}");
+        }
 
         let perm = r#"{
             "session_id": "cc-1",

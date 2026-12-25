@@ -201,9 +201,96 @@ pub fn attach_snapshot(payload: EventPayload, repo: &Path, git_dir: &Path) -> Ev
     }
 }
 
+/// Builds the `check` payload for a finished shell command, or `None` if there is none to report.
+///
+/// Harnesses report one exit code for the whole command line. A failure is recorded as before,
+/// but a pass is only recorded when exit 0 proves the check itself succeeded.
+pub(crate) fn check_payload(command: &str, failed: bool) -> Option<EventPayload> {
+    let cmd = if failed {
+        classify_check_command(command)
+    } else {
+        classify_proven_check(command)
+    }?;
+    Some(EventPayload::Check {
+        cmd,
+        passed: !failed,
+        git: None,
+    })
+}
+
 /// Classifies a shell command as a verification check (tests, linters, typechecks, builds).
 /// Handles quote-aware chaining (`&&`, `||`, `;`) and leading `KEY=VAL` env prefixes.
 pub fn classify_check_command(command: &str) -> Option<String> {
+    split_shell_chain(command)
+        .segments
+        .iter()
+        .rev()
+        .find_map(|seg| match_check(seg.text))
+}
+
+/// Like [`classify_check_command`], but only returns a check that must have succeeded if the
+/// whole command line exited 0.
+///
+/// `cargo test | tail`, `cargo test; echo done`, `cargo test || true` and `cargo test &` all exit 0
+/// when the tests fail, and in `make test || cargo test` the second check may never have run.
+/// `set -o pipefail` and `set -e` are not interpreted, so those commands count as unproven too, and
+/// so does any command with syntax that [`split_shell_chain`] does not follow.
+///
+/// This is for commands written to be run, not for ones written to fool it: a function named `make`,
+/// or a sourced file that calls `exit 0`, still does.
+fn classify_proven_check(command: &str) -> Option<String> {
+    let chain = split_shell_chain(command);
+    if chain.opaque {
+        return None;
+    }
+    let segments = chain.segments;
+    for (i, seg) in segments.iter().enumerate().rev() {
+        let is_last = i + 1 == segments.len();
+        if seg.next == Connector::Background || (!is_last && seg.next != Connector::And) {
+            return None;
+        }
+        let may_be_skipped = (i > 0 && segments[i - 1].next == Connector::Or)
+            || segments[..i].iter().any(|s| may_end_with_zero(s.text));
+        if !seg.piped
+            && !may_be_skipped
+            && let Some(cmd) = match_check(seg.text)
+            && !checks_nothing(&cmd, seg.text)
+        {
+            return Some(cmd);
+        }
+    }
+    None
+}
+
+/// Whether a segment might end the whole command line with exit 0, so that nothing after it runs:
+/// the word `exit`, `return` or `exec` is anywhere in it. A plain `exit 1` cannot, so
+/// `cd app || exit 1; cargo test` still proves the check.
+fn may_end_with_zero(segment: &str) -> bool {
+    let code = segment.trim().strip_prefix("exit ").map(str::parse::<u8>);
+    !matches!(code, Some(Ok(1..)))
+        && segment
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .any(|word| matches!(word, "exit" | "return" | "exec"))
+}
+
+/// Whether a flag makes a check command print something and exit 0 without checking anything, as in
+/// `cargo test --no-run`, `tsc --version` or `make test -n`.
+fn checks_nothing(cmd: &str, segment: &str) -> bool {
+    let tool = cmd.trim_start_matches("npx ");
+    segment.split_whitespace().any(|flag| match flag {
+        "--help" | "-h" | "--version" | "-V" | "--no-run" | "--collect-only" | "--co"
+        | "--list" | "--dry-run" | "--just-print" | "--if-present" | "-DskipTests" => true,
+        "-n" | "-q" | "-t" => tool.starts_with("make "),
+        "-v" => ["make ", "tsc ", "eslint "]
+            .iter()
+            .any(|t| tool.starts_with(t)),
+        "-N" => tool.starts_with("ctest "),
+        _ => false,
+    })
+}
+
+/// Matches one shell segment against the known verification commands.
+fn match_check(segment: &str) -> Option<String> {
     const PREFIXES: &[&str] = &[
         "cargo test",
         "cargo nextest run",
@@ -262,67 +349,152 @@ pub fn classify_check_command(command: &str) -> Option<String> {
         "zig build test",
     ];
 
-    let mut matched: Option<String> = None;
-    for raw_seg in split_shell_segments(command) {
-        let seg = strip_env_assignments(raw_seg.trim());
-        let lower = seg.to_ascii_lowercase();
-        for prefix in PREFIXES {
-            if matches_prefix(&lower, prefix) {
-                matched = Some(truncate_cmd(seg, 60));
-                break;
-            }
-        }
-    }
-    matched
+    let seg = strip_env_assignments(segment.trim());
+    let lower = seg.to_ascii_lowercase();
+    PREFIXES
+        .iter()
+        .any(|prefix| matches_prefix(&lower, prefix))
+        .then(|| truncate_cmd(&seg.replace("\\\n", " "), 60))
 }
 
-/// Splits shell command chains on `;`, `&&`, and `||` while ignoring delimiters inside quotes.
-fn split_shell_segments(cmd: &str) -> Vec<&str> {
-    let mut out = Vec::new();
+/// What joins a shell segment to the one after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Connector {
+    /// `&&`
+    And,
+    /// `||`
+    Or,
+    /// `&`, which puts everything since the last `;` in the background.
+    Background,
+    /// `;`, a newline, or the end of the command.
+    Seq,
+}
+
+/// One non-blank part of a shell command chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Segment<'a> {
+    text: &'a str,
+    next: Connector,
+    /// Contains an unquoted `|`, so its exit code may not be its first command's.
+    piped: bool,
+}
+
+#[derive(Debug)]
+struct Chain<'a> {
+    segments: Vec<Segment<'a>>,
+    /// Has syntax this splitter does not follow, so the segments may not be what the shell runs:
+    /// parentheses, command substitution, a heredoc, `$'...'`, an unclosed quote or `[[`, `function`,
+    /// a carriage return, or a pipe that goes on after a newline.
+    opaque: bool,
+}
+
+/// Splits a shell command chain on `;`, newlines, `&&`, `||` and `&`, dropping comments and
+/// ignoring delimiters that are quoted or backslash-escaped.
+fn split_shell_chain(cmd: &str) -> Chain<'_> {
+    let mut segments = Vec::new();
+    // A blank part is dropped, so `a &&` + newline + `b` keeps its `&&`.
+    let mut push = |text, next, piped| {
+        let seg = Segment { text, next, piped };
+        if !seg.text.trim().is_empty() {
+            segments.push(seg);
+        }
+    };
     let bytes = cmd.as_bytes();
     let mut quote: Option<u8> = None;
+    let mut opaque = false;
+    let mut piped = false;
     let mut start = 0;
     let mut i = 0;
 
     while i < bytes.len() {
         let b = bytes[i];
-        match quote {
-            Some(q) => {
-                if b == b'\\' && q == b'"' {
-                    i += 1;
-                } else if b == q {
-                    quote = None;
-                }
+        let prev = i.checked_sub(1).map(|p| bytes[p]);
+        let next = bytes.get(i + 1).copied();
+        if b == b'\\' && quote != Some(b'\'') {
+            i += 2;
+            // `\ #` is no comment, but backslash-newline-`#` may be one.
+            opaque |= quote.is_none() && bytes.get(i) == Some(&b'#');
+            continue;
+        }
+        if quote != Some(b'\'') && (b == b'`' || (b == b'$' && next == Some(b'('))) {
+            opaque = true;
+        }
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
             }
-            None => {
-                if b == b'\'' || b == b'"' {
-                    quote = Some(b);
-                } else if b == b';' || b == b'\n' || b == b'\r' {
-                    out.push(&cmd[start..i]);
-                    start = i + 1;
-                } else if i + 1 < bytes.len()
-                    && ((b == b'&' && bytes[i + 1] == b'&') || (b == b'|' && bytes[i + 1] == b'|'))
-                {
-                    out.push(&cmd[start..i]);
-                    i += 1;
-                    start = i + 1;
-                }
+            i += 1;
+            continue;
+        }
+
+        let connector = match b {
+            b'\'' | b'"' => {
+                opaque |= b == b'\'' && prev == Some(b'$');
+                quote = Some(b);
+                None
             }
+            b'(' | b')' => {
+                opaque = true;
+                Some(Connector::Seq)
+            }
+            b'<' if next == Some(b'<') => {
+                opaque = true;
+                None
+            }
+            b'#' if prev.is_none_or(|p| p.is_ascii_whitespace() || b";&|".contains(&p)) => {
+                push(&cmd[start..i], Connector::Seq, piped);
+                piped = false;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                start = i;
+                continue;
+            }
+            b'\r' => {
+                opaque |= next != Some(b'\n');
+                None
+            }
+            b';' | b'\n' => Some(Connector::Seq),
+            b'&' if next == Some(b'&') => Some(Connector::And),
+            b'|' if next == Some(b'|') => Some(Connector::Or),
+            // `>|file` is a redirection. `|&` is a pipe, and its `&` is skipped below.
+            b'|' if prev != Some(b'>') => {
+                piped = true;
+                None
+            }
+            // `2>&1`, `<&3` and `&>file` are redirections.
+            b'&' if next != Some(b'>') && !matches!(prev, Some(b'>' | b'<' | b'|')) => {
+                Some(Connector::Background)
+            }
+            _ => None,
+        };
+        if let Some(connector) = connector {
+            push(&cmd[start..i], connector, piped);
+            piped = false;
+            if matches!(connector, Connector::And | Connector::Or) {
+                i += 1;
+            }
+            start = i + 1;
         }
         i += 1;
     }
-    if start < cmd.len() {
-        out.push(&cmd[start..]);
+    push(cmd.get(start..).unwrap_or(""), Connector::Seq, piped);
+    let unfollowed = |seg: &Segment| {
+        let text = seg.text.trim();
+        text.ends_with(['|', '&'])
+            || text.starts_with("function ")
+            || text.contains("[[") != text.contains("]]")
+    };
+    Chain {
+        opaque: opaque || quote.is_some() || segments.iter().any(unfollowed),
+        segments,
     }
-    out
 }
 
 /// Strips leading POSIX env assignments like `RUST_BACKTRACE=1 ` before matching command prefixes.
 fn strip_env_assignments(mut seg: &str) -> &str {
     loop {
-        let Some((first, rest)) = seg.split_once(char::is_whitespace) else {
-            return seg;
-        };
+        let (first, rest) = seg.split_at(first_word_len(seg));
         if let Some((key, _)) = first.split_once('=')
             && !key.is_empty()
             && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -332,6 +504,24 @@ fn strip_env_assignments(mut seg: &str) -> &str {
             return seg;
         }
     }
+}
+
+/// Length of the first shell word, so that `A="b c" make` is split after the closing quote.
+fn first_word_len(seg: &str) -> usize {
+    let mut quote = None;
+    let mut chars = seg.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '\\' if quote != Some('\'') => {
+                chars.next();
+            }
+            _ if quote == Some(c) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(c),
+            _ if quote.is_none() && c.is_whitespace() => return i,
+            _ => {}
+        }
+    }
+    seg.len()
 }
 
 fn matches_prefix(lower_seg: &str, prefix: &str) -> bool {
@@ -455,6 +645,111 @@ mod tests {
         assert_eq!(classify_check_command(r#"echo "done; cargo test""#), None);
         assert_eq!(classify_check_command("git status"), None);
         assert_eq!(classify_check_command("pytest_helper run"), None);
+    }
+
+    #[test]
+    fn a_pass_is_recorded_only_when_exit_zero_proves_it() {
+        let label = |command: &str, failed: bool| match check_payload(command, failed) {
+            Some(EventPayload::Check { cmd, passed, .. }) => {
+                assert_eq!(passed, !failed);
+                Some(cmd)
+            }
+            _ => None,
+        };
+
+        for (command, expected) in [
+            ("make test", "make test"),
+            ("make test\n", "make test"),
+            ("make test;", "make test"),
+            ("cd app && make test", "make test"),
+            ("cd app; make test", "make test"),
+            ("make test && echo done", "make test"),
+            ("make test &&\n  echo done", "make test"),
+            ("make test > out.log 2>&1", "make test > out.log 2>&1"),
+            ("make test &> out.log", "make test &> out.log"),
+            ("make test <&0", "make test <&0"),
+            ("make test >|out.log", "make test >|out.log"),
+            ("make test\r\n", "make test"),
+            ("make test -C a#b", "make test -C a#b"),
+            ("RUSTFLAGS=\"-D warnings\" make test", "make test"),
+            ("[[ -f Makefile ]] && make test", "make test"),
+            ("pytest -n 4 -v", "pytest -n 4 -v"),
+            ("pytest -k 'a|b;c'", "pytest -k 'a|b;c'"),
+            ("pytest \\\n  -q", "pytest -q"),
+            ("make test # all | tests", "make test"),
+            ("make test\n# done", "make test"),
+            ("sleep 1 & make test", "make test"),
+            ("cd app || exit 1; make test", "make test"),
+            // The piped check is unproven, but the one before it had to pass to get there.
+            ("cargo clippy && cargo test | tail", "cargo clippy"),
+            ("true || false && make test", "make test"),
+        ] {
+            assert_eq!(
+                label(command, false).as_deref(),
+                Some(expected),
+                "{command}"
+            );
+        }
+
+        for command in [
+            "make test | tail -3",
+            "make test 2>&1 | tail -3",
+            "make test |& tail",
+            "make test; echo done",
+            "make test\necho done",
+            "make test || true",
+            "make test && echo ok || echo bad",
+            "make test &",
+            "make test & wait",
+            "make lint || make test",
+            "make lint || make test && echo done",
+            "set -o pipefail; make test | tail",
+            "make test |>/dev/null cat",
+            "make test && cargo run &",
+            "[ -f Makefile ] || exit 0; make test",
+            "if [ ! -f Makefile ]; then exit; fi; make test",
+            "exec true && make test",
+            "! exit 0; make test",
+            "echo a|exit && make test",
+            "return && make test",
+            "make test -n",
+            "make test --help",
+            "cargo test --no-run",
+            "npx tsc --version",
+            "tsc -v",
+            // Syntax that is not followed. These run nothing, or not in the order it seems.
+            "echo $(cd app && make test -q)",
+            "export OUT=$(cargo build && make test --quiet)",
+            "echo \"$(echo \" && make test -q \")\"",
+            "echo `cd app && make test -q`",
+            "[ -d app ] || (mkdir app && make test -q)",
+            "cat <<EOF\nx\nEOF\nmake test",
+            "echo $'a\\' && make test -q #'",
+            "make test && echo 'unclosed",
+            "! true |\nmake test",
+            "! true | # c\nmake test",
+            "true\rmake test\n make test",
+            "make test \\ # || true",
+            "[[ -n x && tsc ]]",
+            "function f { true; }; make test",
+        ] {
+            assert_eq!(label(command, false), None, "{command}");
+            // A failure of the same command is still reported.
+            assert!(label(command, true).is_some(), "{command}");
+        }
+        assert_eq!(
+            label("(cd app && make test)", true).as_deref(),
+            Some("make test")
+        );
+        for command in [
+            "cd app # && make test",
+            "git status # then: x && make test",
+            "X='a cargo test b' true",
+            "X=a\\ make\\ test true",
+        ] {
+            assert_eq!(label(command, false), None, "{command}");
+            assert_eq!(label(command, true), None, "{command}");
+        }
     }
 
     #[test]

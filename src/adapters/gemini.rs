@@ -3,9 +3,7 @@
 use serde_json::Value;
 
 use crate::{
-    adapters::{
-        TranslatedEvent, classify_check_command, parse_hook_envelope, response_indicates_failure,
-    },
+    adapters::{TranslatedEvent, check_payload, parse_hook_envelope, response_indicates_failure},
     protocol::{AttentionState, EventPayload},
 };
 
@@ -83,14 +81,12 @@ fn extract_shell_check(val: &Value) -> Option<EventPayload> {
         .get("tool_input")
         .and_then(|v| v.get("command").or_else(|| v.get("cmd")))
         .and_then(Value::as_str)?;
-    let cmd = classify_check_command(command)?;
-    let passed = !response_indicates_failure(val);
-
-    Some(EventPayload::Check {
-        cmd,
-        passed,
-        git: None,
-    })
+    let failed = response_indicates_failure(val);
+    // The hook fires when a background command is launched, so there is no result yet.
+    if !failed && val.pointer("/tool_input/is_background") == Some(&Value::Bool(true)) {
+        return None;
+    }
+    check_payload(command, failed)
 }
 
 #[cfg(test)]
@@ -135,6 +131,17 @@ mod tests {
                 git: None,
             }
         );
+
+        for unproven in [
+            r#"{ "command": "pytest -q | tail" }"#,
+            r#"{ "command": "pytest -q", "is_background": true }"#,
+        ] {
+            let raw = format!(
+                r#"{{ "session_id": "gem-1", "cwd": "C:/dev/promptseam", "hook_event_name": "AfterTool",
+                     "tool_name": "run_shell_command", "tool_input": {unproven} }}"#
+            );
+            assert_eq!(translate(None, &raw).unwrap(), None, "{unproven}");
+        }
 
         let after = r#"{
             "hook_event_name": "AfterAgent",
