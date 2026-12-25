@@ -32,7 +32,7 @@ Built-in adapters are pure JSON-in → `Option<TranslatedEvent>`-out translators
    ```
 2. Reuse shared helpers from `crate::adapters`:
    - `parse_hook_envelope(event_hint, raw_json, "<tool>-default")`
-   - `classify_check_command(command)`
+   - `check_payload(command, failed)` — records a pass only when the command line's exit 0 proves the check succeeded, so `cargo test | tail` or `cargo test; echo done` is not logged as passed. Neither is a command with shell syntax it does not follow, such as `( )`, `$( )` or a heredoc, or a flag that checks nothing, such as `--no-run`
    - `response_indicates_failure(&val)`
 3. Register the module and dispatch arm in `src/adapters/mod.rs` (`run_ingest` + `run_setup`), and list the harness in `USAGE` (`src/emit.rs`).
 4. Add unit tests with real hook JSON fixtures and run:

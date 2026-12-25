@@ -38,11 +38,13 @@ promptseam — calm, honest companion for coding agents
 
 Usage:
   promptseam                                Launch the TUI
-  promptseam setup [claude|gemini|generic]  Print hook setup snippets
-  promptseam ingest <claude|gemini> [event] Ingest native hook JSON from stdin
+  promptseam setup [<harness>|generic]      Print hook setup snippets
+  promptseam ingest <harness> [event]       Ingest native hook JSON from stdin
   promptseam emit --json [--git-dir <dir>]  Read one v1 JSON event from stdin
   promptseam emit <kind> [options]          Emit one structured v1 event
   promptseam -h, --help | -V, --version     Show help or version
+
+Built-in harnesses: claude, gemini, antigravity
 
 Kinds:
   session-start   --harness <h> --session <id> [--slot 1..4]
